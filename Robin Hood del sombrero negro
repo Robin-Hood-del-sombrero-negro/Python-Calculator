@@ -1,0 +1,89 @@
+import math
+from typing import List, Dict, Callable, Union
+
+class AdvancedCalculator:
+    def __init__(self):
+        self.history: List[Dict[str, Union[str, float]]] = []
+        # دیکشنری برای نگهداری عملیات‌ها (الگوی طراحی Strategy)
+        self.operations: Dict[str, Callable[[float, float], float]] = {
+            '+': self.add,
+            '-': self.subtract,
+            '*': self.multiply,
+            '/': self.divide,
+            '^': self.power,
+            'sqrt': self.square_root
+        }
+
+    def add(self, a: float, b: float) -> float:
+        return a + b
+
+    def subtract(self, a: float, b: float) -> float:
+        return a - b
+
+    def multiply(self, a: float, b: float) -> float:
+        return a * b
+
+    def divide(self, a: float, b: float) -> float:
+        if b == 0:
+            raise ZeroDivisionError("Cannot divide by zero.")
+        return a / b
+
+    def power(self, a: float, b: float) -> float:
+        return a ** b
+
+    def square_root(self, a: float, b: float = None) -> float:
+        if a < 0:
+            raise ValueError("Cannot calculate square root of a negative number.")
+        return math.sqrt(a)
+
+    def execute(self, a: float, op: str, b: float = None) -> float:
+        if op not in self.operations:
+            raise ValueError(f"Operator '{op}' is not supported.")
+        
+        result = self.operations[op](a, b)
+        
+        self.history.append({"operand1": a, "operator": op, "operand2": b, "result": result})
+        return result
+
+def main():
+    calc = AdvancedCalculator()
+    
+    print("========================================")
+    print("💎 ENTERPRISE-GRADE PYTHON CALCULATOR 💎")
+    print("========================================")
+    print("Commands: +, -, *, /, ^ (power), sqrt (square root)")
+    print("Type 'exit' to quit.\n")
+
+    while True:
+        try:
+            cmd = input("Enter command (e.g., 5 + 3 or sqrt 16): ").strip().split()
+            
+            if not cmd:
+                continue
+                
+            if cmd[0].lower() == 'exit':
+                print("Saving state... Goodbye!")
+                break
+
+            if len(cmd) == 2: # For sqrt, e.g., "sqrt 16"
+                a, op = float(cmd[1]), cmd[0]
+                result = calc.execute(a, op)
+                print(f"-> {result}")
+                
+            elif len(cmd) == 3: # For standard, e.g., "5 + 3"
+                a, op, b = float(cmd[0]), cmd[1], float(cmd[2])
+                result = calc.execute(a, op, b)
+                print(f"-> {result}")
+                
+            else:
+                print("Invalid format. Use: [number] [op] [number] or [op] [number]")
+
+        except ValueError as e:
+            print(f"Error: {e}")
+        except ZeroDivisionError as e:
+            print(f"Math Error: {e}")
+        except Exception as e:
+            print(f"Unexpected Error: {e}")
+
+if __name__ == "__main__":
+    main()
