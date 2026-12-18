@@ -1,0 +1,2497 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>برج خلیفه و داون‌تاون دبی</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #0a1422 !important;
+    font-family: Tahoma, "Segoe UI", sans-serif; color: #fff;
+    user-select: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+
+  #top-menu {
+    position: absolute; top: 16px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; align-items: center; gap: 8px;
+    background: rgba(12, 18, 28, 0.82);
+    backdrop-filter: blur(10px);
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    z-index: 20;
+  }
+  #top-menu button {
+    background: rgba(66, 133, 244, 0.24);
+    color: #eef6ff;
+    border: 1px solid rgba(130, 185, 255, 0.38);
+    padding: 8px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: bold;
+    font-family: inherit;
+    font-size: 12.5px;
+    transition: 0.15s;
+    white-space: nowrap;
+  }
+  #top-menu button:hover {
+    background: rgba(66, 133, 244, 0.52);
+    transform: translateY(-1px);
+  }
+  #autoRotBtn.active {
+    background: rgba(52, 168, 83, 0.45);
+    border-color: rgba(120, 255, 170, 0.55);
+  }
+  #err {
+    display: none; position: absolute; inset: 0;
+    background: #0a1422; color: #ff8888;
+    align-items: center; justify-content: center;
+    font-size: 16px; padding: 30px; text-align: center; z-index: 99;
+  }
+</style>
+</head>
+<body>
+
+<div id="top-menu">
+  <button id="zoomIn">زوم +</button>
+  <button id="zoomOut">زوم −</button>
+  <button id="rebuildBtn">ساخت از اول</button>
+  <button id="autoRotBtn" class="active">چرخش خودکار: روشن</button>
+</div>
+
+<div id="err">مرورگر شما WebGL2 را پشتیبانی نمی‌کند. لطفاً از Edge یا Chrome جدید استفاده کنید.</div>
+<canvas id="glcanvas"></canvas>
+
+<script>
+(function () {
+  'use strict';
+
+  const canvas = document.getElementById('glcanvas');
+  const gl = canvas.getContext('webgl2', {
+    antialias: true,
+    alpha: false,
+    depth: true,
+    powerPreference: 'high-performance'
+  });
+  if (!gl) {
+    document.getElementById('err').style.display = 'flex';
+    return;
+  }
+
+  // ================================================================
+  // 1. Math Helpers
+  // ================================================================
+  function mat4Perspective(fov, aspect, near, far) {
+    const f = 1.0 / Math.tan(fov * 0.5);
+    const nf = 1.0 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+  function mat4Ortho(l, r, b, t, n, f) {
+    return new Float32Array([
+      2 / (r - l), 0, 0, 0,
+      0, 2 / (t - b), 0, 0,
+      0, 0, -2 / (f - n), 0,
+      -(r + l) / (r - l), -(t + b) / (t - b), -(f + n) / (f - n), 1
+    ]);
+  }
+  function mat4LookAt(eye, center, up) {
+    let zx = eye[0] - center[0], zy = eye[1] - center[1], zz = eye[2] - center[2];
+    let zl = Math.hypot(zx, zy, zz) || 1;
+    zx /= zl; zy /= zl; zz /= zl;
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    let xl = Math.hypot(xx, xy, xz) || 1;
+    xx /= xl; xy /= xl; xz /= xl;
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1
+    ]);
+  }
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[r] * b[c * 4] +
+          a[4 + r] * b[c * 4 + 1] +
+          a[8 + r] * b[c * 4 + 2] +
+          a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      console.error('Shader error:', gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+  function linkProgram(vsSrc, fsSrc) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      console.error('Link error:', gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
+
+  // ================================================================
+  // 2. Dubai Layout: Lake (foreground-left/center), Mall (foreground-right)
+  // ================================================================
+  const LAKE_ELLIPSES = [
+    { cx: -22, cz: 64,  rx: 32, rz: 15, rot: -0.06 },
+    { cx: -38, cz: 82,  rx: 25, rz: 12, rot:  0.10 },
+    { cx:  -4, cz: 84,  rx: 20, rz: 10, rot: -0.12 },
+    { cx: -26, cz: 46,  rx: 16, rz:  8, rot:  0.04 },
+    { cx: -10, cz: 112, rx: 20, rz:  9, rot: -0.08 },
+    { cx: -14, cz: 132, rx: 17, rz:  8, rot:  0.05 },
+    { cx: -18, cz: 98,  rx: 16, rz:  7, rot:  0.00 }
+  ];
+
+  function pointInEllipse(x, z, e, margin) {
+    const dx = x - e.cx, dz = z - e.cz;
+    const cr = Math.cos(-e.rot), sr = Math.sin(-e.rot);
+    const lx = dx * cr - dz * sr;
+    const lz = dx * sr + dz * cr;
+    const rx = e.rx * margin, rz = e.rz * margin;
+    return (lx * lx) / (rx * rx) + (lz * lz) / (rz * rz) <= 1.0;
+  }
+  function pointInLake(x, z, margin) {
+    for (let i = 0; i < LAKE_ELLIPSES.length; i++) {
+      if (pointInEllipse(x, z, LAKE_ELLIPSES[i], margin)) return true;
+    }
+    return false;
+  }
+  function pointInMallZone(x, z) {
+    return x > 16 && x < 112 && z > 46 && z < 190;
+  }
+
+  // ================================================================
+  // 3. Satellite Ground Texture (2048x2048)
+  // ================================================================
+  const GROUND_SPAN = 520;
+
+  function createGroundTexture() {
+    const S = 2048;
+    const c = document.createElement('canvas');
+    c.width = S; c.height = S;
+    const ctx = c.getContext('2d');
+
+    const px = x => (x / GROUND_SPAN + 0.5) * S;
+    const py = z => (z / GROUND_SPAN + 0.5) * S;
+    const sc = l => (l / GROUND_SPAN) * S;
+
+    // Base desert sand
+    ctx.fillStyle = '#a89172';
+    ctx.fillRect(0, 0, S, S);
+
+    // Urban central ground
+    const urb = ctx.createRadialGradient(px(0), py(0), sc(30), px(0), py(0), sc(250));
+    urb.addColorStop(0, '#4d4842');
+    urb.addColorStop(0.55, '#5b5348');
+    urb.addColorStop(1, '#9a8567');
+    ctx.fillStyle = urb;
+    ctx.fillRect(0, 0, S, S);
+
+    // City blocks
+    const palette = ['#7c7265', '#918473', '#6a635b', '#a08f79', '#595550', '#b09e86', '#736c63'];
+    let k = 0;
+    for (let gx = -247; gx <= 247; gx += 13) {
+      for (let gz = -247; gz <= 247; gz += 13) {
+        k++;
+        const jx = Math.sin(k * 1.73) * 1.8;
+        const jz = Math.cos(k * 2.31) * 1.8;
+        const bx = gx + jx, bz = gz + jz;
+        if (Math.hypot(bx, bz) < 18) continue;
+        if (pointInLake(bx, bz, 1.22)) continue;
+        if (pointInMallZone(bx, bz)) continue;
+        const bw = 9.2 + Math.sin(k * 0.7) * 1.6;
+        const bd = 9.2 + Math.cos(k * 0.9) * 1.6;
+
+        // Block shadow
+        ctx.fillStyle = 'rgba(20,16,14,0.32)';
+        ctx.fillRect(px(bx - bw * 0.5 + 0.7), py(bz - bd * 0.5 + 0.7), sc(bw), sc(bd));
+        // Roof
+        ctx.fillStyle = palette[Math.abs(k) % palette.length];
+        ctx.fillRect(px(bx - bw * 0.5), py(bz - bd * 0.5), sc(bw), sc(bd));
+        // Inner courtyard / roof detail
+        ctx.fillStyle = 'rgba(240,230,210,0.16)';
+        ctx.fillRect(px(bx - bw * 0.22), py(bz - bd * 0.22), sc(bw * 0.44), sc(bd * 0.44));
+        // Warm city light dot
+        if (k % 3 === 0) {
+          ctx.fillStyle = 'rgba(255,195,95,0.85)';
+          ctx.beginPath();
+          ctx.arc(px(bx + bw * 0.26), py(bz + bd * 0.24), sc(0.45), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // Roads + warm street lights
+    function drawRoad(x1, z1, x2, z2, width, lights) {
+      ctx.strokeStyle = '#25272b';
+      ctx.lineWidth = sc(width);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(px(x1), py(z1));
+      ctx.lineTo(px(x2), py(z2));
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255,205,120,0.55)';
+      ctx.lineWidth = Math.max(1.2, sc(width * 0.08));
+      ctx.setLineDash([sc(2.0), sc(3.4)]);
+      ctx.beginPath();
+      ctx.moveTo(px(x1), py(z1));
+      ctx.lineTo(px(x2), py(z2));
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (lights) {
+        const len = Math.hypot(x2 - x1, z2 - z1);
+        const n = Math.floor(len / 7);
+        for (let i = 0; i <= n; i++) {
+          const t = i / Math.max(n, 1);
+          const lx = x1 + (x2 - x1) * t;
+          const lz = z1 + (z2 - z1) * t;
+          ctx.fillStyle = 'rgba(255,205,105,0.95)';
+          ctx.beginPath();
+          ctx.arc(px(lx + 1.0), py(lz + 1.0), sc(0.55), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // Ring roads around Downtown
+    const ringRadii = [20, 32, 48, 70, 100, 140, 190];
+    ringRadii.forEach((r, idx) => {
+      ctx.strokeStyle = '#27292d';
+      ctx.lineWidth = sc(idx === 2 ? 4.8 : 3.2);
+      ctx.beginPath();
+      ctx.arc(px(0), py(0), sc(r), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,205,120,0.5)';
+      ctx.lineWidth = Math.max(1.2, sc(0.5));
+      ctx.setLineDash([sc(2.0), sc(3.0)]);
+      ctx.beginPath();
+      ctx.arc(px(0), py(0), sc(r), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    });
+
+    // Radial avenues
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2 + 0.15;
+      drawRoad(Math.cos(a) * 17, Math.sin(a) * 17,
+               Math.cos(a) * 235, Math.sin(a) * 235, 3.0, true);
+    }
+    // Sheikh Zayed Road diagonal strip (behind/right)
+    drawRoad(-180, 30, 180, 95, 5.2, true);
+    drawRoad(-170, -75, 170, -18, 4.6, true);
+
+    // Green plazas around Burj
+    ctx.fillStyle = '#335a2d';
+    ctx.beginPath();
+    ctx.arc(px(0), py(0), sc(15.5), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#d8c9ac';
+    ctx.beginPath();
+    ctx.arc(px(0), py(0), sc(13.2), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#466b3c';
+    for (let i = 0; i < 8; i++) {
+      const a0 = (i / 8) * Math.PI * 2 + 0.15;
+      const a1 = a0 + 0.42;
+      ctx.beginPath();
+      ctx.arc(px(0), py(0), sc(12.2), a0, a1);
+      ctx.arc(px(0), py(0), sc(8.6), a1, a0, true);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = '#b8ab92';
+    ctx.beginPath();
+    ctx.arc(px(0), py(0), sc(7.6), 0, Math.PI * 2);
+    ctx.fill();
+
+    // Lake shore promenade + water in texture
+    LAKE_ELLIPSES.forEach(e => {
+      ctx.save();
+      ctx.translate(px(e.cx), py(e.cz));
+      ctx.rotate(e.rot);
+      ctx.fillStyle = '#d6c5a6';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, sc(e.rx + 2.2), sc(e.rz + 2.2), 0, 0, Math.PI * 2);
+      ctx.fill();
+      const g = ctx.createRadialGradient(0, 0, sc(1.5), 0, 0, sc(Math.max(e.rx, e.rz)));
+      g.addColorStop(0, '#20a8bb');
+      g.addColorStop(0.55, '#137e96');
+      g.addColorStop(1, '#0a5068');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, sc(e.rx), sc(e.rz), 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Mall footprint in texture
+    ctx.fillStyle = '#d7d9dc';
+    ctx.beginPath();
+    ctx.roundRect(px(22), py(52), sc(78), sc(128), sc(9));
+    ctx.fill();
+    ctx.fillStyle = '#c3c0b6';
+    ctx.beginPath();
+    ctx.roundRect(px(26), py(146), sc(68), sc(32), sc(8));
+    ctx.fill();
+
+    // Warm lights along promenade/mall edges
+    for (let i = 0; i < 160; i++) {
+      const a = i * 0.137;
+      const lx = Math.cos(a) * (18 + (i % 7) * 7);
+      const lz = Math.sin(a) * (18 + (i % 7) * 7);
+      if (pointInLake(lx, lz, 1.05)) continue;
+      ctx.fillStyle = 'rgba(255,205,110,0.85)';
+      ctx.beginPath();
+      ctx.arc(px(lx), py(lz), sc(0.45), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Fine sensor grain
+    const img = ctx.getImageData(0, 0, S, S);
+    const data = img.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const n = (Math.random() - 0.5) * 10;
+      data[i] = Math.min(255, Math.max(0, data[i] + n));
+      data[i + 1] = Math.min(255, Math.max(0, data[i + 1] + n));
+      data[i + 2] = Math.min(255, Math.max(0, data[i + 2] + n));
+    }
+    ctx.putImageData(img, 0, 0);
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, c);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
+  const groundTex = createGroundTexture();
+
+  // ================================================================
+  // 4. Shaders
+  // ================================================================
+  const shadowVS = `#version 300 es
+    layout(location=0) in vec3 aPos;
+    layout(location=2) in vec3 aAnim;
+    uniform mat4 uLightVP;
+    uniform float uElapsed;
+    uniform float uBuildTime;
+    void main() {
+      float localT = 1.0;
+      if (aAnim.z > -2.0) {
+        float delay = max(aAnim.z, 0.0) * (uBuildTime * 0.82);
+        localT = clamp((uElapsed - delay) / 0.36, 0.0, 1.0);
+      }
+      if (localT <= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      float s = 1.0 - pow(1.0 - localT, 3.0);
+      vec3 pos = vec3(aPos.x, aPos.y * s + aAnim.x, aPos.z);
+      gl_Position = uLightVP * vec4(pos, 1.0);
+    }
+  `;
+  const shadowFS = `#version 300 es
+    precision highp float;
+    void main() {}
+  `;
+
+  const mainVS = `#version 300 es
+    layout(location=0) in vec3 aPos;
+    layout(location=1) in vec3 aNormal;
+    layout(location=2) in vec3 aAnim;
+    layout(location=3) in vec3 aMat;
+    layout(location=4) in vec3 aTang;
+
+    uniform mat4 uVP;
+    uniform mat4 uLightVP;
+    uniform float uElapsed;
+    uniform float uBuildTime;
+
+    out vec3 vWorldPos;
+    out vec3 vNormal;
+    out vec3 vMat;
+    out vec3 vTang;
+    out vec4 vShadowCoord;
+    out float vBaseY;
+
+    void main() {
+      float localT = 1.0;
+      if (aAnim.z > -2.0) {
+        float delay = max(aAnim.z, 0.0) * (uBuildTime * 0.82);
+        localT = clamp((uElapsed - delay) / 0.36, 0.0, 1.0);
+      }
+      if (localT <= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      float s = 1.0 - pow(1.0 - localT, 3.0);
+      vec3 pos = vec3(aPos.x, aPos.y * s + aAnim.x, aPos.z);
+      vWorldPos = pos;
+      vNormal = aNormal;
+      vMat = aMat;
+      vTang = aTang;
+      vBaseY = aAnim.x;
+      vShadowCoord = uLightVP * vec4(pos, 1.0);
+      gl_Position = uVP * vec4(pos, 1.0);
+    }
+  `;
+
+  const mainFS = `#version 300 es
+    precision highp float;
+
+    in vec3 vWorldPos;
+    in vec3 vNormal;
+    in vec3 vMat;
+    in vec3 vTang;
+    in vec4 vShadowCoord;
+    in float vBaseY;
+
+    uniform vec3 uCamPos;
+    uniform vec3 uSunDir;
+    uniform sampler2D uShadowMap;
+    uniform sampler2D uGroundTex;
+    uniform float uTime;
+
+    out vec4 outColor;
+
+    float hash12(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    float hash13(vec3 p3) {
+      p3 = fract(p3 * 0.1031);
+      p3 += dot(p3, p3.zyx + 31.32);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    vec3 aces(vec3 x) {
+      const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+
+    vec3 toDisplay(vec3 lin) {
+      lin = max(lin, 0.0);
+      lin = aces(lin * 1.08);
+      return pow(lin, vec3(1.0 / 2.2));
+    }
+
+    // Cheap sunset sky for glass reflections
+    vec3 sunsetSkyCheap(vec3 dir) {
+      float h = clamp(dir.y, -0.05, 1.0);
+      vec3 zen = vec3(0.015, 0.125, 0.50);
+      vec3 mid = vec3(0.06, 0.30, 0.72);
+      vec3 hor = vec3(1.10, 0.58, 0.45);
+
+      vec3 col = mix(hor, mid, smoothstep(0.0, 0.27, h));
+      col = mix(col, zen, smoothstep(0.23, 0.85, h));
+
+      vec2 cuv = dir.xz / (max(h, 0.02) + 0.22);
+      float a = 0.58;
+      mat2 R = mat2(cos(a), -sin(a), sin(a), cos(a));
+      vec2 ruv = R * cuv;
+      float n = sin(ruv.x * 1.6 + ruv.y * 2.8 + 0.7) * 0.5 + 0.5;
+      n *= sin(ruv.x * 2.7 - ruv.y * 1.9 + 2.1) * 0.5 + 0.5;
+      float cloud = smoothstep(0.22, 0.72, n)
+                  * smoothstep(0.01, 0.22, h)
+                  * smoothstep(0.95, 0.35, h);
+      col = mix(col, vec3(1.10, 0.52, 0.58), cloud * 0.62);
+
+      float sd = max(dot(normalize(dir), uSunDir), 0.0);
+      col += vec3(1.20, 0.68, 0.32) * pow(sd, 8.0) * 0.45;
+      return col;
+    }
+
+    float sampleShadow(vec4 sc, float bias) {
+      vec3 proj = sc.xyz / sc.w;
+      proj = proj * 0.5 + 0.5;
+      if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
+      float cur = proj.z - bias;
+      float sh = 0.0;
+      vec2 texel = vec2(1.0 / 2048.0);
+      for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+          float d = texture(uShadowMap, proj.xy + vec2(x, y) * texel).r;
+          sh += (cur > d) ? 0.0 : 1.0;
+        }
+      }
+      return sh / 9.0;
+    }
+
+    void main() {
+      vec3 N = normalize(vNormal);
+      vec3 V = normalize(uCamPos - vWorldPos);
+      vec3 L = normalize(uSunDir);
+      vec3 H = normalize(L + V);
+
+      float ndl = max(dot(N, L), 0.0);
+      float ndv = max(dot(N, V), 0.0);
+      float ndh = max(dot(N, H), 0.0);
+      float fresnel = 0.05 + 0.95 * pow(1.0 - ndv, 4.5);
+
+      float shadow = sampleShadow(vShadowCoord, 0.0018);
+
+      vec3 sunCol = vec3(1.0, 0.64, 0.34) * 2.4 * shadow;
+      vec3 skyAmb = vec3(0.10, 0.24, 0.48);
+      vec3 gndAmb = vec3(0.34, 0.20, 0.18);
+      vec3 ambient = mix(gndAmb, skyAmb, 0.5 + 0.5 * N.y);
+
+      vec3 refl = sunsetSkyCheap(reflect(-V, N));
+
+      float matID = floor(vMat.x + 0.5);
+      float aux = vMat.y;
+      float faceU = vMat.z;
+      float seed = vTang.y;
+      float worldY = vTang.x;
+
+      vec3 col = vec3(0.0);
+
+      // ------------------------------------------------------------
+      // 0: BURJ KHALIFA CURTAIN WALL
+      // ------------------------------------------------------------
+      if (matID < 0.5) {
+        float floorY = worldY * 2.7 + seed * 0.31;
+        float fY = fract(floorY);
+        float dY = max(fwidth(floorY), 0.0008);
+        float glassBand = smoothstep(0.16 - dY, 0.16 + dY, fY)
+                        * smoothstep(0.84 + dY, 0.84 - dY, fY);
+        float uC = faceU * 2.8 + seed * 1.7;
+        float fU = fract(uC);
+        float dU = max(fwidth(uC), 0.0008);
+        float mull = smoothstep(0.10 - dU, 0.10 + dU, fU)
+                   * smoothstep(0.90 + dU, 0.90 - dU, fU);
+
+        vec2 cell = floor(vec2(uC, floorY)) + seed;
+        float rnd = hash12(cell);
+        float mech = step(mod(worldY + 0.6, 11.8), 0.55);
+
+        vec3 glassCool = vec3(0.08, 0.14, 0.24);
+        vec3 goldGlass = vec3(0.78, 0.52, 0.22);
+        vec3 frameCol = vec3(0.64, 0.58, 0.48);
+
+        vec3 surf = mix(glassCool, goldGlass, clamp(ndl * 0.78 + rnd * 0.15, 0.0, 1.0));
+        surf = mix(surf, frameCol, clamp((1.0 - glassBand) * 0.78 + (1.0 - mull) * 0.35, 0.0, 1.0));
+        surf = mix(surf, vec3(0.04, 0.07, 0.12), mech * 0.82);
+
+        float hGrad = 0.75 + 0.45 * clamp(worldY / 98.0, 0.0, 1.0);
+        vec3 litCol = surf * (ambient * 1.45 + sunCol * ndl * 1.30 * hGrad);
+
+        float F = clamp(fresnel * 0.86 + 0.08, 0.0, 0.92);
+        litCol = mix(litCol, refl * 1.25, F * (1.0 - mech * 0.7) * (0.55 + 0.45 * glassBand));
+        litCol += vec3(1.55, 1.0, 0.52) * pow(ndh, 64.0) * 1.7 * shadow;
+
+        float winLit = step(0.91, hash12(cell * 1.73 + 4.2));
+        litCol += vec3(1.8, 1.05, 0.45) * winLit * glassBand * mull * (1.0 - mech) * 0.85;
+
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 1: BURJ TERRACES / MECHANICAL
+      // ------------------------------------------------------------
+      } else if (matID < 1.5) {
+        vec3 base = vec3(0.055, 0.07, 0.10);
+        vec3 litCol = base * (ambient * 1.2 + sunCol * ndl * 0.85);
+        litCol = mix(litCol, refl * 0.6, fresnel * 0.35);
+        litCol += vec3(1.4, 0.9, 0.45) * step(0.86, hash12(vec2(worldY * 0.7, seed))) * 0.5;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 2: STAINLESS STEEL SPIRE
+      // ------------------------------------------------------------
+      } else if (matID < 2.5) {
+        vec3 metal = vec3(0.78, 0.82, 0.88);
+        vec3 litCol = metal * (ambient * 1.9 + sunCol * ndl * 1.15);
+        litCol = mix(litCol, refl * 1.15, fresnel * 0.65);
+        litCol += vec3(2.0, 1.55, 1.0) * pow(ndh, 110.0) * 1.8 * shadow;
+        litCol += vec3(0.55, 0.85, 1.1) * smoothstep(82.0, 100.0, worldY) * 0.35;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 3: WARM LIT PODIUM / GLASS ATRIUM
+      // ------------------------------------------------------------
+      } else if (matID < 3.5) {
+        float fy = fract(worldY * 2.3 + seed * 0.4);
+        float d = max(fwidth(worldY * 2.3), 0.001);
+        float win = smoothstep(0.14 - d, 0.14 + d, fy) * smoothstep(0.86 + d, 0.86 - d, fy);
+        vec3 warmGlass = vec3(0.38, 0.22, 0.09);
+        vec3 litCol = warmGlass * (ambient * 1.3 + sunCol * ndl * 1.1);
+        litCol += vec3(2.1, 1.25, 0.48) * win * 0.78;
+        litCol = mix(litCol, refl * 0.9, fresnel * 0.4 * (1.0 - win * 0.6));
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 4: GROUND SATELLITE MAP
+      // ------------------------------------------------------------
+      } else if (matID < 4.5) {
+        vec2 uv = vWorldPos.xz / 520.0 + 0.5;
+        vec3 sat = texture(uGroundTex, uv).rgb;
+        vec3 linSat = pow(sat, vec3(2.2)) * 1.25;
+        float sunF = 0.38 + 0.75 * ndl * (0.35 + 0.65 * shadow);
+        vec3 litCol = linSat * (ambient * 1.15 + sunCol * sunF * 0.55);
+        float glint = smoothstep(0.62, 0.95, sat.r) * smoothstep(0.72, 0.30, sat.b);
+        litCol += vec3(1.25, 0.65, 0.22) * glint * 1.35;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 5: TURQUOISE FOUNTAIN LAKE
+      // ------------------------------------------------------------
+      } else if (matID < 5.5) {
+        vec2 p = vWorldPos.xz;
+        float t = uTime;
+        float w1 = sin(p.x * 0.55 + t * 1.3) * cos(p.y * 0.45 - t * 1.1);
+        float w2 = sin(p.x * 1.15 - p.y * 0.90 + t * 2.1);
+        float w3 = sin(p.x * 2.20 + p.y * 1.70 - t * 2.7);
+        vec3 wn = normalize(N + vec3(w1 * 0.10 + w2 * 0.06, 0.0, w3 * 0.08));
+        vec3 wr = reflect(-V, wn);
+        vec3 wsky = sunsetSkyCheap(wr);
+        float wfres = 0.04 + 0.96 * pow(1.0 - max(dot(wn, V), 0.0), 4.0);
+
+        vec3 deep = vec3(0.005, 0.15, 0.22);
+        vec3 midW = vec3(0.02, 0.34, 0.42);
+        vec3 shallow = vec3(0.04, 0.56, 0.58);
+        vec3 wbase = mix(deep, midW, smoothstep(-45.0, 5.0, p.x));
+        wbase = mix(wbase, shallow, 0.35 * (w1 * 0.5 + 0.5));
+        wbase *= 0.85 + 0.30 * (w2 * 0.5 + 0.5);
+
+        vec3 litCol = mix(wbase * (0.5 + 0.65 * ndl * shadow), wsky * 1.15, clamp(wfres * 0.9 + 0.15, 0.0, 0.9));
+
+        float streak = smoothstep(0.35, 0.95, sin(p.x * 0.7 + w1 * 2.0 + t * 0.8) * 0.5 + 0.5)
+                     * smoothstep(0.0, 0.7, sin(p.y * 0.5 - t * 0.6) * 0.5 + 0.5);
+        litCol += vec3(1.55, 0.78, 0.28) * streak * (0.55 + 0.45 * sin(t * 2.0 + p.x)) * (0.35 + 0.4 * wfres);
+
+        float jetZone = exp(-pow((p.x + 26.0) / 24.0, 2.0) - pow((p.y - 72.0) / 22.0, 2.0));
+        litCol += vec3(0.15, 0.72, 0.85) * jetZone * (0.45 + 0.35 * sin(t * 4.0 + p.x * 0.7));
+
+        float spec = pow(max(dot(wr, L), 0.0), 180.0);
+        litCol += vec3(1.65, 1.0, 0.55) * spec * 1.2 * shadow;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 6,7,13: GLASS SKYSCRAPERS (teal / gold / silver)
+      // ------------------------------------------------------------
+      } else if (matID < 7.5 || (matID > 12.5 && matID < 13.5)) {
+        float styleGold = (matID > 6.5 && matID < 7.5) ? 1.0 : 0.0;
+        float styleTeal = (matID > 5.5 && matID < 6.5) ? 1.0 : 0.0;
+        float styleSilver = (matID > 12.5) ? 1.0 : 0.0;
+
+        float floorsPer = mix(2.55, 3.15, aux * 0.65);
+        float floorY = worldY * floorsPer + seed * 0.73;
+        float fY = fract(floorY);
+        float dY = max(fwidth(floorY), 0.0008);
+        float glassBand = smoothstep(0.15 - dY, 0.15 + dY, fY)
+                        * smoothstep(0.85 + dY, 0.85 - dY, fY);
+
+        float uC = faceU * mix(2.1, 3.2, aux) + seed * 2.3;
+        float fU = fract(uC);
+        float dU = max(fwidth(uC), 0.0008);
+        float mull = smoothstep(0.09 - dU, 0.09 + dU, fU)
+                   * smoothstep(0.91 + dU, 0.91 - dU, fU);
+
+        float windowMask = glassBand * mull;
+        vec2 cell = floor(vec2(uC, floorY)) + seed;
+        float rnd = hash12(cell);
+
+        vec3 glassBase;
+        if (styleTeal > 0.5) {
+          glassBase = mix(vec3(0.012, 0.065, 0.13), vec3(0.04, 0.17, 0.29), rnd);
+        } else if (styleGold > 0.5) {
+          glassBase = mix(vec3(0.18, 0.10, 0.035), vec3(0.50, 0.30, 0.10), rnd);
+        } else {
+          glassBase = mix(vec3(0.035, 0.09, 0.14), vec3(0.10, 0.22, 0.30), rnd);
+        }
+
+        vec3 frameCol = mix(vec3(0.30, 0.31, 0.33), vec3(0.68, 0.58, 0.44), styleGold * 0.85 + 0.08);
+        vec3 surf = mix(glassBase, frameCol, 1.0 - windowMask);
+        surf = mix(surf, vec3(0.88, 0.56, 0.22), ndl * (0.32 + 0.38 * styleGold));
+        surf *= 0.84 + 0.36 * rnd;
+
+        vec3 litCol = surf * (ambient * 1.35 + sunCol * ndl * 1.05);
+        float F = clamp(fresnel * 0.90 + 0.06, 0.0, 0.93);
+        vec3 reflCol = sunsetSkyCheap(reflect(-V, N)) * mix(1.0, 1.18, styleSilver);
+        litCol = mix(litCol, reflCol, F * (0.34 + 0.38 * styleSilver + 0.22 * styleTeal));
+
+        litCol += sunCol * pow(ndh, 46.0) * 1.35 * (0.45 + 0.55 * windowMask);
+
+        float litChance = mix(0.13, 0.24, styleGold) * (0.55 + 0.65 * aux);
+        float litMask = step(1.0 - litChance, hash12(cell * 1.37 + 9.1)) * windowMask;
+        vec3 warmWin = mix(vec3(1.65, 0.95, 0.38), vec3(1.95, 1.28, 0.65), hash12(cell + 3.3));
+        litCol += warmWin * litMask * 0.92;
+
+        float coolLit = step(0.965, hash12(cell * 2.1 + 5.0)) * windowMask;
+        litCol += vec3(0.85, 1.10, 1.40) * coolLit * 0.55;
+
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 10: BRONZE RIBBED TOWER (wide right tower in photo)
+      // ------------------------------------------------------------
+      } else if (matID < 10.5) {
+        float yC = worldY * 2.45 + seed * 0.4;
+        float fY = fract(yC);
+        float dY = max(fwidth(yC), 0.0008);
+        float band = smoothstep(0.05 - dY, 0.05 + dY, fY) * smoothstep(0.62 + dY, 0.62 - dY, fY);
+        float glassStrip = smoothstep(0.62 - dY, 0.62 + dY, fY) * smoothstep(0.98 + dY, 0.98 - dY, fY);
+
+        float uC = faceU * 1.7 + seed;
+        float fU = fract(uC);
+        float dU = max(fwidth(uC), 0.0008);
+        float rib = smoothstep(0.08 - dU, 0.08 + dU, fU) * smoothstep(0.92 + dU, 0.92 - dU, fU);
+
+        vec3 bronze = vec3(0.68, 0.37, 0.12);
+        vec3 darkG = vec3(0.045, 0.055, 0.075);
+        vec3 surf = mix(darkG, bronze, clamp(band * 0.9 + rib * 0.25, 0.0, 1.0));
+
+        vec3 litCol = surf * (ambient * 1.25 + sunCol * ndl * 1.18);
+        float F = clamp(fresnel * 0.6 + 0.05, 0.0, 0.85);
+        litCol = mix(litCol, refl, F * (0.25 + 0.45 * glassStrip));
+        litCol += sunCol * pow(ndh, 36.0) * 1.0;
+
+        vec2 cell = floor(vec2(uC * 2.0, yC));
+        float litMask = step(0.78, hash12(cell + seed)) * glassStrip * rib;
+        litCol += vec3(1.75, 1.05, 0.42) * litMask * 0.85;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 11: DARK SAPPHIRE ANGULAR GLASS
+      // ------------------------------------------------------------
+      } else if (matID < 11.5) {
+        float floorY = worldY * 2.8 + seed * 0.5;
+        float fY = fract(floorY);
+        float dY = max(fwidth(floorY), 0.0008);
+        float glassBand = smoothstep(0.15 - dY, 0.15 + dY, fY) * smoothstep(0.85 + dY, 0.85 - dY, fY);
+        float uC = faceU * 2.4 + seed;
+        float fU = fract(uC);
+        float dU = max(fwidth(uC), 0.0008);
+        float mull = smoothstep(0.09 - dU, 0.09 + dU, fU) * smoothstep(0.91 + dU, 0.91 - dU, fU);
+        float windowMask = glassBand * mull;
+        vec2 cell = floor(vec2(uC, floorY)) + seed;
+        float rnd = hash12(cell);
+
+        vec3 glass = mix(vec3(0.006, 0.020, 0.055), vec3(0.020, 0.060, 0.130), rnd);
+        vec3 frame = vec3(0.10, 0.15, 0.22);
+        vec3 surf = mix(glass, frame, 1.0 - windowMask);
+
+        vec3 litCol = surf * (ambient * 1.1 + sunCol * ndl * 0.85);
+        float F = clamp(fresnel * 1.0 + 0.08, 0.0, 0.96);
+        litCol = mix(litCol, refl * 1.15, F * (0.55 + 0.25 * windowMask));
+        litCol += vec3(1.3, 1.3, 1.5) * pow(ndh, 90.0) * 1.25 * shadow;
+        litCol += sunCol * pow(ndh, 28.0) * 0.45;
+
+        float litMask = step(0.86, hash12(cell * 1.61 + 2.7)) * windowMask;
+        litCol += vec3(1.75, 1.1, 0.5) * litMask * 0.75;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 12: OLD TOWN / WARM SANDSTONE LOW-RISE
+      // ------------------------------------------------------------
+      } else if (matID < 12.5) {
+        vec3 plaster = mix(vec3(0.52, 0.36, 0.20), vec3(0.80, 0.58, 0.34),
+                           hash12(vec2(seed * 1.3, aux * 3.1)));
+        float noiseV = sin(vWorldPos.x * 1.7 + seed) * sin(vWorldPos.z * 1.9 + seed * 2.0) * 0.06
+                     + sin(vWorldPos.y * 4.3 + seed) * 0.03;
+        plaster *= 1.0 + noiseV;
+
+        float floorsPer = 2.55;
+        float yC = worldY * floorsPer + seed * 0.7;
+        float fY = fract(yC);
+        float dY = max(fwidth(yC), 0.0008);
+        float uC = faceU * 2.2 + seed;
+        float fU = fract(uC);
+        float dU = max(fwidth(uC), 0.0008);
+
+        float winX = smoothstep(0.22 - dU, 0.22 + dU, fU) * smoothstep(0.78 + dU, 0.78 - dU, fU);
+        float winY = smoothstep(0.26 - dY, 0.26 + dY, fY) * smoothstep(0.74 + dY, 0.74 - dY, fY);
+        float arch = smoothstep(0.58, 0.30, abs(fU - 0.5) + max(0.0, fY - 0.56) * 1.6);
+        float winMask = winX * winY * arch;
+
+        vec3 darkWin = vec3(0.025, 0.018, 0.015);
+        vec3 surf = mix(plaster, darkWin, winMask * 0.88);
+
+        float ao = mix(0.55, 1.0, smoothstep(0.0, 3.2, worldY));
+        vec3 litCol = surf * (ambient * 1.38 + sunCol * ndl * 1.12) * ao;
+
+        float rnd = hash12(floor(vec2(uC * 3.0, yC)) + seed);
+        litCol += vec3(2.15, 1.22, 0.45) * winMask * step(0.52, rnd) * 0.95;
+
+        float trim = 1.0 - smoothstep(0.05, 0.12, fY);
+        litCol *= 1.0 - trim * 0.16;
+        col = litCol;
+
+      // ------------------------------------------------------------
+      // 8: MALL DOMES / PROMENADE STONE / PLAZA
+      // ------------------------------------------------------------
+      } else if (matID < 8.5) {
+        if (aux > 0.62 && aux < 0.92) {
+          // Blue glass skylight dome on Mall
+          float floorY = worldY * 2.0 + seed;
+          float fY = fract(floorY);
+          float dY = max(fwidth(floorY), 0.001);
+          float frame = smoothstep(0.0, 0.12 + dY, fY) * smoothstep(1.0, 0.88 - dY, fY);
+          vec3 glass = vec3(0.035, 0.12, 0.22);
+          vec3 litCol = glass * (ambient * 1.4 + sunCol * ndl * 1.1);
+          float F = clamp(fresnel * 0.85 + 0.1, 0.0, 0.92);
+          litCol = mix(litCol, refl * 1.15, F * 0.62);
+          litCol += vec3(1.4, 1.0, 0.55) * pow(ndh, 60.0) * 0.9;
+          litCol *= 0.75 + 0.25 * (1.0 - frame);
+          col = litCol;
+        } else {
+          float roofPanel = smoothstep(0.93, 0.98, max(fract(vWorldPos.x * 0.32), fract(vWorldPos.z * 0.32)));
+          vec3 roofCol = mix(vec3(0.72, 0.74, 0.77), vec3(0.92, 0.88, 0.80),
+                             smoothstep(0.30, 0.55, aux));
+          roofCol *= 0.93 + 0.07 * roofPanel;
+          vec3 litCol = roofCol * (ambient * 1.45 + sunCol * ndl * 1.08);
+          litCol = mix(litCol, refl * 1.05, fresnel * 0.42);
+          litCol += vec3(1.6, 1.05, 0.58) * pow(ndh, 50.0) * 0.75 * shadow;
+
+          // Warm golden rim/terrace lights near Mall base
+          float rim = smoothstep(1.4, 0.1, abs(worldY - (vBaseY + 0.4)));
+          litCol += vec3(1.4, 0.78, 0.30) * rim * step(0.32, aux) * 0.35;
+          col = litCol;
+        }
+
+      // ------------------------------------------------------------
+      // 9: RED BEACON
+      // ------------------------------------------------------------
+      } else if (matID < 9.5) {
+        float pulse = 0.65 + 0.35 * sin(uTime * 4.2);
+        col = vec3(2.4, 0.14, 0.08) * pulse;
+
+      // ------------------------------------------------------------
+      // 14: FOUNTAIN JETS / SPRAY
+      // ------------------------------------------------------------
+      } else if (matID < 14.5) {
+        float jetH = max(seed, 0.5);
+        float hFrac = clamp((worldY - vBaseY) / jetH, 0.0, 1.0);
+        float flick = 0.82 + 0.18 * sin(uTime * 7.0 + seed * 13.0 + worldY * 2.0);
+        float env = smoothstep(0.0, 0.12, hFrac) * smoothstep(1.0, 0.32, hFrac);
+        if (env * flick < 0.05) discard;
+        vec3 spray = mix(vec3(0.45, 0.92, 1.0), vec3(1.35, 1.65, 1.85), env);
+        col = spray * env * flick * 2.25;
+
+      // ------------------------------------------------------------
+      // 15: WARM CITY / STREET LIGHTS
+      // ------------------------------------------------------------
+      } else if (matID < 15.5) {
+        col = vec3(2.2, 1.15, 0.42) * 1.25;
+
+      // ------------------------------------------------------------
+      // 16: PALM TREES (trunk & green fronds)
+      // ------------------------------------------------------------
+      } else if (matID < 16.5) {
+        if (aux > 0.5) {
+          col = vec3(0.20, 0.10, 0.04) * (ambient * 1.2 + sunCol * ndl * 0.9);
+        } else {
+          float rnd = hash12(vec2(seed * 2.1, 1.3));
+          vec3 green = mix(vec3(0.018, 0.085, 0.022), vec3(0.075, 0.24, 0.055), ndl * 0.6 + rnd * 0.4);
+          vec3 litCol = green * (ambient * 1.1 + sunCol * ndl * 0.95);
+          litCol += vec3(0.55, 0.32, 0.07) * pow(ndl, 3.0) * 0.45;
+          col = litCol;
+        }
+
+      } else {
+        col = vec3(0.2, 0.2, 0.2);
+      }
+
+      // Atmospheric aerial perspective (warm pink/blue haze for background city)
+      float distCam = length(uCamPos - vWorldPos);
+      float fogAmt = 1.0 - exp(-pow(max(distCam - 75.0, 0.0) * 0.0021, 1.35));
+      fogAmt = clamp(fogAmt, 0.0, 0.70);
+      if (matID < 0.5 || (matID > 1.5 && matID < 2.5)) fogAmt *= 0.42;
+      vec3 viewDir = normalize(vWorldPos - uCamPos);
+      vec3 fogCol = mix(vec3(0.98, 0.56, 0.44), vec3(0.22, 0.40, 0.74),
+                        smoothstep(-0.02, 0.32, viewDir.y));
+      col = mix(col, fogCol, fogAmt);
+
+      col = toDisplay(col);
+      outColor = vec4(col, 1.0);
+    }
+  `;
+
+  const skyVS = `#version 300 es
+    layout(location=0) in vec2 aPos;
+    out vec2 vUV;
+    void main() {
+      vUV = aPos;
+      gl_Position = vec4(aPos, 0.9999, 1.0);
+    }
+  `;
+
+  const skyFS = `#version 300 es
+    precision highp float;
+    in vec2 vUV;
+    uniform vec3 uCamDir;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform vec3 uSunDir;
+    uniform float uAspect;
+    uniform float uTanHalf;
+    uniform float uTime;
+    out vec4 outColor;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+    float noise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash(i), hash(i + vec2(1, 0)), f.x),
+        mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x),
+        f.y
+      );
+    }
+    float fbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      for (int i = 0; i < 4; i++) {
+        v += a * noise(p);
+        p = p * 2.03 + vec2(13.7, 7.9);
+        a *= 0.5;
+      }
+      return v;
+    }
+    vec3 aces(vec3 x) {
+      const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+
+    void main() {
+      vec3 dir = normalize(uCamDir + uCamRight * vUV.x * uAspect * uTanHalf + uCamUp * vUV.y * uTanHalf);
+      float h = dir.y;
+
+      vec3 zen = vec3(0.015, 0.125, 0.50);
+      vec3 mid = vec3(0.06, 0.30, 0.72);
+      vec3 hor = vec3(1.10, 0.58, 0.45);
+      vec3 below = vec3(0.35, 0.27, 0.23);
+
+      vec3 col;
+      if (h > 0.0) {
+        col = mix(hor, mid, smoothstep(0.0, 0.28, h));
+        col = mix(col, zen, smoothstep(0.24, 0.85, h));
+      } else {
+        col = mix(hor, below, smoothstep(0.0, -0.08, h));
+      }
+
+      // Warm glow near left horizon
+      float sunAz = max(dot(normalize(vec3(dir.x, 0.0, dir.z) + 1e-5),
+                            normalize(vec3(uSunDir.x, 0.0, uSunDir.z))), 0.0);
+      col += vec3(0.95, 0.38, 0.18) * pow(sunAz, 3.0) * smoothstep(0.36, 0.0, h) * 0.55;
+
+      if (h > 0.005) {
+        vec2 cuv = dir.xz / (h + 0.20) * 1.05 + vec2(uTime * 0.003, uTime * 0.0015);
+        float a = 0.58;
+        mat2 R = mat2(cos(a), -sin(a), sin(a), cos(a));
+        vec2 ruv = R * cuv;
+
+        float w1 = fbm(ruv * 0.75 + vec2(1.2, 0.4));
+        float w2 = fbm(ruv * 0.75 + vec2(5.3, 2.1));
+        vec2 warp = vec2(w1, w2) - 0.5;
+
+        float d1 = fbm(ruv * vec2(0.85, 1.9) + warp * 1.8 + vec2(0.4, 0.0));
+        float d2 = fbm(ruv * vec2(2.2, 4.2) - warp * 1.4 + vec2(3.1, 1.7));
+        float dens = d1 * 0.68 + d2 * 0.32;
+        float mask = smoothstep(0.42, 0.74, dens)
+                   * smoothstep(0.01, 0.16, h)
+                   * smoothstep(1.0, 0.30, h);
+
+        vec3 cShadow = vec3(0.42, 0.18, 0.34);
+        vec3 cMid = vec3(1.15, 0.56, 0.62);
+        vec3 cLit = vec3(1.65, 0.96, 0.72);
+        float lightF = smoothstep(0.35, 0.85, d2 + w1 * 0.4);
+        vec3 cloudCol = mix(cShadow, cMid, smoothstep(0.2, 0.7, dens));
+        cloudCol = mix(cloudCol, cLit, lightF * 0.78);
+
+        float sd = max(dot(dir, uSunDir), 0.0);
+        cloudCol += vec3(1.25, 0.62, 0.25) * pow(sd, 4.0) * 0.5;
+        col = mix(col, cloudCol, mask * 0.86);
+
+        // High wispy cirrus
+        float d3 = fbm(ruv * vec2(1.7, 4.8) + warp * 0.8 + vec2(7.0, 2.0));
+        float wisps = smoothstep(0.50, 0.78, d3)
+                    * smoothstep(0.12, 0.35, h)
+                    * smoothstep(1.0, 0.55, h);
+        col = mix(col, vec3(1.05, 0.62, 0.62), wisps * 0.32);
+      }
+
+      // Sun glow & disc (off to left, low)
+      float sd = max(dot(dir, uSunDir), 0.0);
+      col += vec3(1.8, 0.95, 0.5) * pow(sd, 12.0) * 0.55;
+      col += vec3(2.4, 1.5, 0.85) * pow(sd, 120.0) * 1.2;
+
+      col = max(col, 0.0);
+      col = aces(col * 1.05);
+      col = pow(col, vec3(1.0 / 2.2));
+      outColor = vec4(col, 1.0);
+    }
+  `;
+
+  // Post-processing shaders (Bloom + subtle cinematic grade)
+  const quadVS = `#version 300 es
+    layout(location=0) in vec2 aPos;
+    out vec2 vUV;
+    void main() {
+      vUV = aPos * 0.5 + 0.5;
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  const brightFS = `#version 300 es
+    precision highp float;
+    in vec2 vUV;
+    uniform sampler2D uTex;
+    out vec4 outColor;
+    void main() {
+      vec3 c = texture(uTex, vUV).rgb;
+      float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      float mask = smoothstep(0.66, 0.92, l);
+      outColor = vec4(c * mask, 1.0);
+    }
+  `;
+
+  const blurFS = `#version 300 es
+    precision highp float;
+    in vec2 vUV;
+    uniform sampler2D uTex;
+    uniform vec2 uDir;
+    out vec4 outColor;
+    void main() {
+      vec3 sum = texture(uTex, vUV).rgb * 0.227;
+      sum += texture(uTex, vUV + uDir * 1.384).rgb * 0.316;
+      sum += texture(uTex, vUV - uDir * 1.384).rgb * 0.316;
+      sum += texture(uTex, vUV + uDir * 3.230).rgb * 0.070;
+      sum += texture(uTex, vUV - uDir * 3.230).rgb * 0.070;
+      outColor = vec4(sum, 1.0);
+    }
+  `;
+
+  const compFS = `#version 300 es
+    precision highp float;
+    in vec2 vUV;
+    uniform sampler2D uScene;
+    uniform sampler2D uBloom;
+    out vec4 outColor;
+    void main() {
+      vec3 scene = texture(uScene, vUV).rgb;
+      vec3 bloom = texture(uBloom, vUV).rgb;
+      vec3 col = scene + bloom * 0.48;
+
+      float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = mix(vec3(l), col, 1.12);
+      col = (col - 0.5) * 1.04 + 0.5;
+      col = max(col, 0.0);
+
+      vec2 q = vUV - 0.5;
+      col *= 1.0 - dot(q, q) * 0.14;
+      outColor = vec4(col, 1.0);
+    }
+  `;
+
+  const shadowProg = linkProgram(shadowVS, shadowFS);
+  const mainProg = linkProgram(mainVS, mainFS);
+  const skyProg = linkProgram(skyVS, skyFS);
+  const brightProg = linkProgram(quadVS, brightFS);
+  const blurProg = linkProgram(quadVS, blurFS);
+  const compProg = linkProgram(quadVS, compFS);
+
+  // ================================================================
+  // 5. Shadow Map & Post-Processing FBO Setup
+  // ================================================================
+  const SHADOW_SIZE = 2048;
+  const shadowFBO = gl.createFramebuffer();
+  const shadowTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24,
+    SHADOW_SIZE, SHADOW_SIZE, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+  gl.drawBuffers([gl.NONE]);
+  gl.readBuffer(gl.NONE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  let usePost = true;
+  const sceneMSFBO = gl.createFramebuffer();
+  const sceneColorRB = gl.createRenderbuffer();
+  const sceneDepthRB = gl.createRenderbuffer();
+  const resolveFBO = gl.createFramebuffer();
+  const resolveTex = gl.createTexture();
+  const bloomFBO1 = gl.createFramebuffer();
+  const bloomTex1 = gl.createTexture();
+  const bloomFBO2 = gl.createFramebuffer();
+  const bloomTex2 = gl.createTexture();
+
+  let postW = 0, postH = 0, bloomW = 0, bloomH = 0;
+
+  function setupTexFBO(fbo, tex, w, h) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  }
+
+  function setupPost(w, h) {
+    if (w === postW && h === postH) return;
+    postW = w; postH = h;
+
+    const maxS = gl.getParameter(gl.MAX_SAMPLES) || 4;
+    const samples = Math.min(4, Math.max(1, maxS));
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneMSFBO);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, sceneColorRB);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, sceneColorRB);
+
+    gl.bindRenderbuffer(gl.RENDERBUFFER, sceneDepthRB);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sceneDepthRB);
+    const okMS = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+
+    const okRes = setupTexFBO(resolveFBO, resolveTex, w, h);
+
+    bloomW = Math.max(2, (w / 2) | 0);
+    bloomH = Math.max(2, (h / 2) | 0);
+    const okB1 = setupTexFBO(bloomFBO1, bloomTex1, bloomW, bloomH);
+    const okB2 = setupTexFBO(bloomFBO2, bloomTex2, bloomW, bloomH);
+
+    usePost = okMS && okRes && okB1 && okB2;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  // ================================================================
+  // 6. Geometry Builder
+  // ================================================================
+  const verts = [];
+
+  function pushVert(x, y, z, nx, ny, nz, animBaseY, prog, matID, aux, faceU, seed) {
+    verts.push(
+      x, y - animBaseY, z,
+      nx, ny, nz,
+      animBaseY, 0.0, prog,
+      matID, aux, faceU,
+      y, seed, 0.0
+    );
+  }
+
+  function pushTri(v1, v2, v3, animBaseY, prog, matID, aux, u1, u2, u3, seed) {
+    const ux = v2[0] - v1[0], uy = v2[1] - v1[1], uz = v2[2] - v1[2];
+    const vx = v3[0] - v1[0], vy = v3[1] - v1[1], vz = v3[2] - v1[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nx /= l; ny /= l; nz /= l;
+
+    pushVert(v1[0], v1[1], v1[2], nx, ny, nz, animBaseY, prog, matID, aux, u1, seed);
+    pushVert(v2[0], v2[1], v2[2], nx, ny, nz, animBaseY, prog, matID, aux, u2, seed);
+    pushVert(v3[0], v3[1], v3[2], nx, ny, nz, animBaseY, prog, matID, aux, u3, seed);
+  }
+
+  function pushQuad(p1, p2, p3, p4, animBaseY, prog, matID, aux, u1, u2, u3, u4, seed) {
+    pushTri(p1, p2, p3, animBaseY, prog, matID, aux, u1, u2, u3, seed);
+    pushTri(p1, p3, p4, animBaseY, prog, matID, aux, u1, u3, u4, seed);
+  }
+
+  function makeChamferProfile(rx, rz, c) {
+    const cc = Math.min(c || 0, Math.min(rx, rz) * 0.45);
+    if (cc < 0.001) {
+      return [
+        [rx, rz], [-rx, rz], [-rx, -rz], [rx, -rz]
+      ];
+    }
+    return [
+      [rx - cc, rz],
+      [-rx + cc, rz],
+      [-rx, rz - cc],
+      [-rx, -rz + cc],
+      [-rx + cc, -rz],
+      [rx - cc, -rz],
+      [rx, -rz + cc],
+      [rx, rz - cc]
+    ];
+  }
+
+  function makeEllipseProfile(rx, rz, sides) {
+    const pts = [];
+    for (let i = 0; i < sides; i++) {
+      const a = (i / sides) * Math.PI * 2;
+      pts.push([Math.cos(a) * rx, Math.sin(a) * rz]);
+    }
+    return pts;
+  }
+
+  function rotProfile(pts, rot) {
+    if (!rot) return pts;
+    const c = Math.cos(rot), s = Math.sin(rot);
+    return pts.map(p => [p[0] * c - p[1] * s, p[0] * s + p[1] * c]);
+  }
+
+  function pushPrismTier(cx, cz, prof, yBot, h, tiltX, tiltZ, matID, aux, prog, seed, animBaseY, capMatID) {
+    const N = prof.length;
+    if (N < 3 || h <= 0.0001) return;
+
+    const b = [], t = [];
+    for (let i = 0; i < N; i++) {
+      const lx = prof[i][0], lz = prof[i][1];
+      b.push([cx + lx, yBot, cz + lz]);
+      t.push([cx + lx, yBot + h + tiltX * lx + tiltZ * lz, cz + lz]);
+    }
+
+    let uAcc = 0;
+    for (let i = 0; i < N; i++) {
+      const j = (i + 1) % N;
+      const segLen = Math.hypot(prof[j][0] - prof[i][0], prof[j][1] - prof[i][1]);
+      pushQuad(
+        b[i], t[i], t[j], b[j],
+        animBaseY, prog, matID, aux,
+        uAcc, uAcc, uAcc + segLen, uAcc + segLen, seed
+      );
+      uAcc += segLen;
+    }
+
+    const capID = (capMatID !== undefined) ? capMatID : matID;
+    const c = [cx, yBot + h, cz];
+    for (let i = 0; i < N; i++) {
+      const j = (i + 1) % N;
+      pushTri(c, t[j], t[i], animBaseY, prog, capID, aux, 0.0, 1.0, 0.5, seed);
+    }
+  }
+
+  function pushCylinder(cx, cz, yBot, h, rBot, rTop, sides, matID, aux, prog, seed, animBaseY, capTop) {
+    if (h <= 0.0001) return;
+    const b = [], t = [];
+    for (let i = 0; i < sides; i++) {
+      const a = (i * Math.PI * 2) / sides;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      b.push([cx + ca * rBot, yBot, cz + sa * rBot, ca, sa]);
+      t.push([cx + ca * rTop, yBot + h, cz + sa * rTop, ca, sa]);
+    }
+    const slope = (rBot - rTop) / Math.max(h, 0.001);
+    for (let i = 0; i < sides; i++) {
+      const j = (i + 1) % sides;
+      const n0x = b[i][3], n0z = b[i][4];
+      const n1x = b[j][3], n1z = b[j][4];
+      const l0 = Math.hypot(n0x, slope, n0z) || 1;
+      const l1 = Math.hypot(n1x, slope, n1z) || 1;
+
+      pushVert(b[i][0], b[i][1], b[i][2], n0x / l0, slope / l0, n0z / l0, animBaseY, prog, matID, aux, 0.0, seed);
+      pushVert(t[i][0], t[i][1], t[i][2], n0x / l0, slope / l0, n0z / l0, animBaseY, prog, matID, aux, 0.0, seed);
+      pushVert(t[j][0], t[j][1], t[j][2], n1x / l1, slope / l1, n1z / l1, animBaseY, prog, matID, aux, 1.0, seed);
+
+      pushVert(b[i][0], b[i][1], b[i][2], n0x / l0, slope / l0, n0z / l0, animBaseY, prog, matID, aux, 0.0, seed);
+      pushVert(t[j][0], t[j][1], t[j][2], n1x / l1, slope / l1, n1z / l1, animBaseY, prog, matID, aux, 1.0, seed);
+      pushVert(b[j][0], b[j][1], b[j][2], n1x / l1, slope / l1, n1z / l1, animBaseY, prog, matID, aux, 1.0, seed);
+    }
+
+    if (capTop) {
+      const c = [cx, yBot + h, cz];
+      const topPts = t.map(p => [p[0], p[1], p[2]]);
+      for (let i = 0; i < sides; i++) {
+        const j = (i + 1) % sides;
+        pushTri(c, topPts[j], topPts[i], animBaseY, prog, matID, aux, 0.0, 1.0, 0.5, seed);
+      }
+    }
+  }
+
+  function pushFanDisk(cx, cz, rx, rz, y, sides, rot, matID, aux, prog, seed, animBaseY) {
+    const c = [cx, y, cz];
+    const pts = [];
+    const cr = Math.cos(rot || 0), sr = Math.sin(rot || 0);
+    for (let i = 0; i < sides; i++) {
+      const a = (i / sides) * Math.PI * 2;
+      const lx = Math.cos(a) * rx, lz = Math.sin(a) * rz;
+      pts.push([cx + lx * cr - lz * sr, y, cz + lx * sr + lz * cr]);
+    }
+    for (let i = 0; i < sides; i++) {
+      const j = (i + 1) % sides;
+      pushTri(c, pts[j], pts[i], animBaseY, prog, matID, aux, 0.0, 1.0, 0.5, seed);
+    }
+  }
+
+  function pushDomeRoof(cx, cz, rx, rz, domeH, yBase, rot, matID, aux, prog, seed, animBaseY) {
+    const sides = 30;
+    const rings = 8;
+    const cr = Math.cos(rot || 0), sr = Math.sin(rot || 0);
+    const ringPts = [];
+
+    for (let k = 0; k < rings; k++) {
+      const t = k / rings;
+      const rf = Math.cos(t * Math.PI * 0.5);
+      const yy = yBase + domeH * Math.sin(t * Math.PI * 0.5);
+      const pts = [];
+      for (let i = 0; i < sides; i++) {
+        const a = (i / sides) * Math.PI * 2;
+        const lx = Math.cos(a) * rx * rf;
+        const lz = Math.sin(a) * rz * rf;
+        pts.push([cx + lx * cr - lz * sr, yy, cz + lx * sr + lz * cr]);
+      }
+      ringPts.push(pts);
+    }
+
+    let uAcc = 0;
+    for (let k = 0; k < rings - 1; k++) {
+      const outer = ringPts[k];
+      const inner = ringPts[k + 1];
+      uAcc = 0;
+      for (let i = 0; i < sides; i++) {
+        const j = (i + 1) % sides;
+        const segLen = Math.hypot(outer[j][0] - outer[i][0], outer[j][2] - outer[i][2]);
+        pushQuad(
+          outer[i], inner[i], inner[j], outer[j],
+          animBaseY, prog, matID, aux,
+          uAcc, uAcc, uAcc + segLen, uAcc + segLen, seed
+        );
+        uAcc += segLen;
+      }
+    }
+
+    const last = ringPts[rings - 1];
+    const topC = [cx, yBase + domeH, cz];
+    for (let i = 0; i < sides; i++) {
+      const j = (i + 1) % sides;
+      pushTri(topC, last[j], last[i], animBaseY, prog, matID, aux, 0.0, 1.0, 0.5, seed);
+    }
+  }
+
+  // Burj Khalifa chamfered Y-wing blade
+  function pushWingBlade(cx, cz, baseY, h, rStart, rEnd, widStart, widEnd, angle, prog, matID, seed) {
+    const ca = Math.cos(angle), sa = Math.sin(angle);
+    function pt(u, v, y) {
+      return [cx + u * ca - v * sa, y, cz + u * sa + v * ca];
+    }
+    const ws0 = widStart * 0.5, ws1 = widEnd * 0.5;
+    const len = Math.max(rEnd - rStart, 0.01);
+    const nose1 = rEnd - len * 0.36;
+    const nose2 = rEnd - len * 0.12;
+    const wMid = ws0 * 0.92;
+    const wNose2 = Math.min(ws1 * 0.65, ws0 * 0.42);
+
+    const prof = [
+      [rStart, -ws0],
+      [nose1, -wMid],
+      [nose2, -wNose2],
+      [rEnd, 0],
+      [nose2, wNose2],
+      [nose1, wMid],
+      [rStart, ws0]
+    ];
+
+    const bP = [], tP = [];
+    for (let k = 0; k < prof.length; k++) {
+      bP.push(pt(prof[k][0], prof[k][1], baseY));
+      tP.push(pt(prof[k][0], prof[k][1], baseY + h));
+    }
+
+    let uAcc = 0;
+    for (let k = 0; k < prof.length - 1; k++) {
+      const segLen = Math.hypot(prof[k + 1][0] - prof[k][0], prof[k + 1][1] - prof[k][1]);
+      pushQuad(
+        bP[k], tP[k], tP[k + 1], bP[k + 1],
+        baseY, prog, matID, 0.0,
+        uAcc, uAcc, uAcc + segLen, uAcc + segLen, seed
+      );
+      uAcc += segLen;
+    }
+
+    for (let k = 1; k < prof.length - 1; k++) {
+      pushTri(tP[0], tP[k + 1], tP[k], baseY, prog, 1, 0.0, 0.0, 1.0, 0.5, seed);
+    }
+  }
+
+  // ================================================================
+  // 7. Scene Construction
+  // ================================================================
+  const BUILD_TIME = 3.6;
+
+  function pushGroundPlane() {
+    const G = 260, y = 0.0;
+    pushQuad(
+      [-G, y, G],
+      [G, y, G],
+      [G, y, -G],
+      [-G, y, -G],
+      0, -5, 4, 0.0,
+      0.0, 1.0, 1.0, 0.0, 0.0
+    );
+  }
+
+  function buildWater() {
+    // Stone underlay rims (staggered y to avoid z-fight)
+    LAKE_ELLIPSES.forEach((e, idx) => {
+      pushFanDisk(e.cx, e.cz, e.rx * 1.07 + 1.2, e.rz * 1.07 + 1.2,
+        0.18 + idx * 0.005, 40, e.rot, 8, 0.46, -5, idx, 0);
+    });
+
+    // Water grid union
+    const step = 1.8;
+    const x0 = -90, x1 = 25, z0 = 34, z1 = 146;
+    const yW = 0.30;
+    for (let z = z0; z < z1; z += step) {
+      for (let x = x0; x < x1; x += step) {
+        const mx = x + step * 0.5, mz = z + step * 0.5;
+        if (!pointInLake(mx, mz, 0.95)) continue;
+        pushQuad(
+          [x, yW, z + step],
+          [x + step, yW, z + step],
+          [x + step, yW, z],
+          [x, yW, z],
+          0, -5, 5, 0.0,
+          0.0, 1.0, 1.0, 0.0, 0.0
+        );
+      }
+    }
+  }
+
+  function pushTower(cx, cz, w, d, H, style, crown, opts) {
+    opts = opts || {};
+    const rot = opts.rot || 0;
+    const prog = (opts.prog !== undefined) ? opts.prog : 0.08;
+    const seed = (opts.seed !== undefined) ? opts.seed : (cx * 0.13 + cz * 0.17 + H * 0.07);
+    const aux = (opts.aux !== undefined) ? opts.aux : (0.2 + 0.7 * Math.abs(Math.sin(seed * 2.3)));
+    const cham = (opts.cham !== undefined) ? opts.cham : 0.22;
+    const animB = 0;
+
+    const cr = Math.cos(rot), sr = Math.sin(rot);
+    function rotOff(dx, dz) {
+      return [dx * cr - dz * sr, dx * sr + dz * cr];
+    }
+
+    function tierAt(cxT, czT, wT, dT, y0, h, scale, shiftX, shiftZ, tiltX, tiltZ, matID, capID) {
+      const prof = rotProfile(
+        makeChamferProfile(wT * 0.5 * scale, dT * 0.5 * scale, Math.min(wT, dT) * cham * 0.5 * scale),
+        rot
+      );
+      const [ox, oz] = rotOff(shiftX || 0, shiftZ || 0);
+      pushPrismTier(cxT + ox, czT + oz, prof, y0, h, tiltX || 0, tiltZ || 0,
+        matID, aux, prog, seed, animB, capID !== undefined ? capID : matID);
+    }
+
+    function addSpire(cxT, czT, y0, spH, rBot) {
+      if (spH < 1) return;
+      pushCylinder(cxT, czT, y0, spH, rBot || 0.22, 0.03, 7, 2, 0, prog, seed, animB, true);
+      if (H > 46) {
+        pushCylinder(cxT, czT, y0 + spH - 0.3, 0.35, 0.14, 0.14, 6, 9, 0, prog, seed, animB, true);
+      }
+    }
+
+    const podH = Math.min(3.4, H * 0.11 + 0.9);
+    // Podium (warm lit base)
+    tierAt(cx, cz, w * 1.32, d * 1.32, 0, podH, 1.0, 0, 0, 0, 0, 3, 8);
+
+    const R = H - podH;
+
+    if (crown === 'twinSlant') {
+      for (let side = -1; side <= 1; side += 2) {
+        const [sx, sz] = rotOff(side * w * 0.36, 0);
+        const cxS = cx + sx, czS = cz + sz;
+        const wS = w * 0.56, dS = d * 0.86;
+        const H2 = (side > 0) ? H : H * 0.92;
+        const R2 = H2 - podH;
+
+        tierAt(cxS, czS, wS, dS, podH, R2 * 0.68, 1.0, 0, 0, 0, 0, style, style);
+        tierAt(cxS, czS, wS, dS, podH + R2 * 0.68, R2 * 0.22, 0.84, side * wS * 0.04, 0,
+          side * wS * 0.16, dS * 0.05, style, 1);
+        const [bx, bz] = rotOff(side * wS * 0.12, 0);
+        addSpire(cxS + bx, czS + bz, podH + R2 * 0.88, R2 * 0.18, 0.20);
+      }
+      // Skybridge
+      tierAt(cx, cz, w * 0.72, d * 0.30, podH + R * 0.62, 1.8, 1.0, 0, 0, 0, 0, 8, 8);
+      return;
+    }
+
+    if (crown === 'slant' || crown === 'slantSpire') {
+      tierAt(cx, cz, w, d, podH, R * 0.62, 1.0, 0, 0, 0, 0, style, style);
+      tierAt(cx, cz, w, d, podH + R * 0.62, R * 0.18, 0.84, w * 0.03, 0, 0, 0, style, 1);
+      const tiltSign = Math.sin(seed * 1.7) >= 0 ? 1 : -1;
+      tierAt(cx, cz, w, d, podH + R * 0.80, R * 0.20, 0.76, w * 0.05, 0,
+        tiltSign * w * 0.30, d * 0.10, style, style);
+      if (crown === 'slantSpire') {
+        const [bx, bz] = rotOff(-tiltSign * w * 0.12, 0);
+        addSpire(cx + bx, cz + bz, podH + R * 0.98, R * 0.26, 0.18);
+      } else {
+        tierAt(cx, cz, w, d, podH + R * 0.99, R * 0.06, 0.42, 0, 0, 0, 0, 8, 8);
+      }
+      return;
+    }
+
+    if (crown === 'bronzeMast') {
+      tierAt(cx, cz, w, d, podH, R * 0.72, 1.0, 0, 0, 0, 0, style, style);
+      tierAt(cx, cz, w, d, podH + R * 0.72, R * 0.12, 0.86, 0, 0, 0, 0, style, 1);
+      tierAt(cx, cz, w, d, podH + R * 0.84, R * 0.10, 0.66, 0, 0, 0, 0, style, style);
+      addSpire(cx, cz, podH + R * 0.94, R * 0.36, 0.28);
+      addSpire(cx + w * 0.18, cz, podH + R * 0.94, R * 0.22, 0.14);
+      addSpire(cx - w * 0.18, cz, podH + R * 0.94, R * 0.18, 0.12);
+      return;
+    }
+
+    if (crown === 'angular') {
+      tierAt(cx, cz, w, d, podH, R * 0.66, 1.0, 0, 0, 0, 0, style, style);
+      const tiltSign = Math.sin(seed * 2.1) >= 0 ? 1 : -1;
+      tierAt(cx, cz, w, d, podH + R * 0.66, R * 0.30, 0.88, w * 0.04, 0,
+        tiltSign * w * 0.24, d * 0.12, style, style);
+      tierAt(cx, cz, w, d, podH + R * 0.94, R * 0.06, 0.50, 0, 0, 0, 0, 1, 1);
+      return;
+    }
+
+    if (crown === 'flatMast') {
+      tierAt(cx, cz, w, d, podH, R * 0.78, 1.0, 0, 0, 0, 0, style, style);
+      tierAt(cx, cz, w, d, podH + R * 0.78, R * 0.14, 0.80, 0, 0, 0, 0, style, 1);
+      tierAt(cx, cz, w, d, podH + R * 0.92, R * 0.08, 0.54, 0, 0, 0, 0, 8, 8);
+      addSpire(cx, cz, podH + R * 0.98, R * 0.30, 0.22);
+      return;
+    }
+
+    if (crown === 'setbackSpire') {
+      tierAt(cx, cz, w, d, podH, R * 0.66, 1.0, 0, 0, 0, 0, style, style);
+      tierAt(cx, cz, w, d, podH + R * 0.66, R * 0.16, 0.84, 0, 0, 0, 0, style, 1);
+      tierAt(cx, cz, w, d, podH + R * 0.82, R * 0.12, 0.66, 0, 0, 0, 0, style, 1);
+      tierAt(cx, cz, w, d, podH + R * 0.94, R * 0.06, 0.48, 0, 0, 0, 0, 8, 8);
+      addSpire(cx, cz, podH + R * 0.99, R * 0.26, 0.20);
+      return;
+    }
+
+    // default / 'setback' / 'flat'
+    tierAt(cx, cz, w, d, podH, R * 0.68, 1.0, 0, 0, 0, 0, style, style);
+    tierAt(cx, cz, w, d, podH + R * 0.68, R * 0.18, 0.84, w * 0.02, 0, 0, 0, style, 1);
+    tierAt(cx, cz, w, d, podH + R * 0.86, R * 0.12, 0.66, w * 0.04, 0, 0, 0, style, 1);
+    tierAt(cx, cz, w, d, podH + R * 0.98, R * 0.02, 0.44, 0, 0, 0, 0, 8, 8);
+    if (H > 52 || crown === 'flatMast') {
+      addSpire(cx, cz, podH + R * 0.99, R * 0.16 + (H > 60 ? 4.0 : 1.5), 0.16);
+    }
+  }
+
+  function pushOldTownBlock(cx, cz, w, d, h, rot, seed, windTower) {
+    const prog = 0.02 + (Math.abs(Math.sin(seed * 1.9)) * 0.10);
+    const aux = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(seed * 2.7));
+    const animB = 0;
+
+    // Main sandstone block
+    pushPrismTier(
+      cx, cz,
+      rotProfile(makeChamferProfile(w * 0.5, d * 0.5, 0.10), rot),
+      0, h, 0, 0, 12, aux, prog, seed, animB, 12
+    );
+
+    // Roof parapet trim
+    pushPrismTier(
+      cx, cz,
+      rotProfile(makeChamferProfile(w * 0.53, d * 0.53, 0.08), rot),
+      h, 0.24, 0, 0, 12, aux * 0.45, prog, seed + 0.7, animB, 12
+    );
+
+    // Warm lit arcade base
+    pushPrismTier(
+      cx, cz,
+      rotProfile(makeChamferProfile(w * 0.51, d * 0.51, 0.08), rot),
+      0, Math.min(1.05, h * 0.36), 0, 0, 3, aux * 0.4, prog, seed + 1.3, animB, 3
+    );
+
+    // Upper setback room
+    if (h > 3.6) {
+      const cr = Math.cos(rot), sr = Math.sin(rot);
+      const ox = w * 0.08 * cr - (-d * 0.06) * sr;
+      const oz = w * 0.08 * sr + (-d * 0.06) * cr;
+      pushPrismTier(
+        cx + ox, cz + oz,
+        rotProfile(makeChamferProfile(w * 0.30, d * 0.32, 0.05), rot),
+        h + 0.24, 0.85, 0, 0, 12, aux * 0.85 + 0.1, prog, seed + 2.1, animB, 12
+      );
+    }
+
+    // Traditional wind tower (barjeel)
+    if (windTower) {
+      const cr = Math.cos(rot), sr = Math.sin(rot);
+      const lx = w * 0.27, lz = -d * 0.27;
+      const wx = cx + lx * cr - lz * sr;
+      const wz = cz + lx * sr + lz * cr;
+      const wh = 1.6 + h * 0.34;
+      pushPrismTier(
+        wx, wz,
+        rotProfile(makeChamferProfile(w * 0.13, d * 0.13, 0.03), rot),
+        h + 0.2, wh, 0, 0, 12, 0.72, prog, seed + 3.1, animB, 12
+      );
+      pushPrismTier(
+        wx, wz,
+        rotProfile(makeChamferProfile(w * 0.16, d * 0.16, 0.02), rot),
+        h + 0.2 + wh, 0.28, 0, 0, 12, 0.35, prog, seed + 3.8, animB, 12
+      );
+      pushCylinder(wx, wz, h + 0.2 + wh + 0.28, 0.7, 0.08, 0.02, 5, 2, 0, prog, seed + 4.0, animB, true);
+    }
+
+    // Warm rooftop lantern
+    if (Math.sin(seed * 3.3) > 0.1) {
+      pushPrismTier(
+        cx, cz,
+        rotProfile(makeChamferProfile(0.42, 0.42, 0), rot),
+        h + 0.24, 0.35, 0, 0, 15, 0.0, prog, seed + 5.1, animB, 15
+      );
+    }
+  }
+
+  function pushPalm(cx, cz, h, seed) {
+    const prog = 0.04 + (Math.abs(Math.sin(seed)) * 0.08);
+    pushCylinder(cx, cz, 0, h, 0.16, 0.11, 5, 16, 0.85, prog, seed, 0, false);
+    pushCylinder(cx, cz, h - 0.1, 1.0, 1.45, 0.15, 6, 16, 0.2, prog, seed + 1.1, 0, true);
+  }
+
+  function pushMall() {
+    const prog = 0.01;
+    // Podium blocks (white-silver mall structure)
+    pushPrismTier(56, 94, makeChamferProfile(38, 40, 7), 0, 5.2, 0, 0, 8, 0.36, prog, 11.1, 0, 8);
+    pushPrismTier(46, 140, makeChamferProfile(24, 24, 5), 0, 6.2, 0, 0, 8, 0.38, prog, 11.7, 0, 8);
+    pushPrismTier(72, 136, makeChamferProfile(27, 28, 5), 0, 5.6, 0, 0, 8, 0.34, prog, 12.3, 0, 8);
+
+    // Warm lit arcade strips on Mall front/lake edges
+    pushPrismTier(44, 155, makeChamferProfile(20, 2.2, 0.6), 1.8, 3.0, 0, 0, 3, 0, prog, 12.9, 0, 3);
+    pushPrismTier(22.5, 108, makeChamferProfile(2.0, 26, 0.5), 1.8, 3.0, 0, 0, 3, 0, prog, 13.4, 0, 3);
+    pushPrismTier(30, 104, makeChamferProfile(2.0, 22, 0.5), 1.8, 2.8, 0, 0, 3, 0, prog, 13.8, 0, 3);
+
+    // White curved domes & blue glass skylight domes
+    const domes = [
+      // [cx, cz, rx, rz, H, rot, aux]
+      [36, 152, 19, 12, 6.5, 0.10, 0.12],
+      [58, 148, 20, 12, 6.0, -0.10, 0.15],
+      [28, 136, 15, 9.5, 5.2, 0.15, 0.10],
+      [50, 128, 18, 11, 5.5, -0.08, 0.74],
+      [72, 130, 17, 10, 5.0, 0.12, 0.14],
+      [40, 112, 17, 10, 5.0, -0.15, 0.12],
+      [62, 108, 18, 10, 4.8, 0.08, 0.75],
+      [84, 100, 16, 9.5, 4.5, -0.10, 0.12],
+      [34, 92, 16, 9, 4.4, 0.10, 0.14],
+      [56, 88, 17, 10, 4.6, -0.05, 0.12],
+      [78, 80, 15, 9, 4.2, 0.15, 0.14],
+      [42, 70, 14, 8, 3.8, -0.12, 0.52]
+    ];
+
+    domes.forEach((d, i) => {
+      // Determine base podium height under dome
+      let yBase = 5.0;
+      if (d[1] > 124 && d[0] > 58) yBase = 5.6;
+      else if (d[1] > 122) yBase = 6.2;
+      pushDomeRoof(d[0], d[1], d[2], d[3], d[4], yBase, d[5], 8, d[6], prog, 20 + i, 0);
+    });
+  }
+
+  function pushBurjKhalifa() {
+    // Base podium terraces
+    pushPrismTier(0, 0, makeEllipseProfile(12.6, 12.6, 24), 0.1, 1.8, 0, 0, 8, 0.46, 0.01, 1.1, 0, 8);
+    pushPrismTier(0, 0, makeEllipseProfile(9.6, 9.6, 20), 1.9, 1.9, 0, 0, 3, 0.2, 0.02, 1.5, 0, 3);
+    pushPrismTier(0, 0, makeChamferProfile(8.2, 8.2, 2.2), 3.8, 2.2, 0, 0, 8, 0.36, 0.03, 1.8, 0, 8);
+
+    const tiers = 38;
+    const heights = [];
+    let rawSum = 0;
+    for (let i = 0; i < tiers; i++) {
+      const r = i / (tiers - 1);
+      let h = 1.45 + Math.sin(r * Math.PI) * 0.70 + (1 - r) * 0.50;
+      if (i < 3) h = 2.15 - i * 0.18;
+      heights.push(h);
+      rawSum += h;
+    }
+    const mainRoofY = 78.0;
+    const scaleH = mainRoofY / rawSum;
+
+    let y = 0;
+    const baseAngles = [
+      Math.PI / 6,
+      Math.PI / 6 + (2 * Math.PI) / 3,
+      Math.PI / 6 + (4 * Math.PI) / 3
+    ];
+
+    const wingCfg = [
+      { maxTier: 36, rStartF: 0.56, reachBase: 8.10, reachTop: 1.15, widBase: 2.35, widTop: 0.48 },
+      { maxTier: 31, rStartF: 0.56, reachBase: 7.70, reachTop: 1.30, widBase: 2.20, widTop: 0.52 },
+      { maxTier: 26, rStartF: 0.56, reachBase: 7.30, reachTop: 1.48, widBase: 2.05, widTop: 0.56 }
+    ];
+
+    for (let i = 0; i < tiers; i++) {
+      const r = i / (tiers - 1);
+      const h = heights[i] * scaleH;
+      const prog = (i / tiers) * 0.88;
+      const isPodium = (i < 3);
+      const coreR = 2.35 * Math.pow(1.0 - r, 0.88) + 0.50 * Math.pow(r, 0.88);
+
+      // Central core
+      pushPrismTier(
+        0, 0,
+        makeChamferProfile(
+          (isPodium ? coreR * 1.12 : coreR * 0.98),
+          (isPodium ? coreR * 1.12 : coreR * 0.98),
+          coreR * 0.30
+        ),
+        y, h, 0, 0, isPodium ? 3 : 0, 0, prog, i * 1.1, y, 1
+      );
+
+      // 3 Staggered Main Wings + Flanking Tubes + Nose Tubes
+      wingCfg.forEach((cfg, wIdx) => {
+        if (i > cfg.maxTier) return;
+        const ang = baseAngles[wIdx];
+        const rW = Math.pow(r, 0.82);
+        const reach = cfg.reachBase * (1 - rW) + cfg.reachTop * rW;
+        const wid = cfg.widBase * (1 - r) + cfg.widTop * r;
+        const rStart = coreR * cfg.rStartF;
+
+        pushWingBlade(
+          0, 0, y, h * 0.99, rStart, rStart + reach,
+          wid, wid * 0.86, ang, prog + wIdx * 0.001, isPodium ? 3 : 0, i + wIdx * 3
+        );
+
+        const flankMax = Math.floor(cfg.maxTier * 0.72);
+        if (i <= flankMax) {
+          const rFl = i / Math.max(flankMax, 1);
+          const flReach = reach * (0.64 - 0.26 * rFl);
+          const flWid = wid * (0.46 - 0.14 * rFl);
+          const latOff = wid * 0.46 + flWid * 0.44;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+
+          for (let side = -1; side <= 1; side += 2) {
+            const ox = -sa * side * latOff + ca * rStart * 0.12;
+            const oz = ca * side * latOff + sa * rStart * 0.12;
+            pushWingBlade(
+              ox, oz, y, h * 0.97,
+              rStart * 0.42, rStart * 0.42 + flReach,
+              flWid, flWid * 0.80, ang, prog + 0.004, isPodium ? 3 : 0, i + wIdx * 5 + side
+            );
+          }
+        }
+
+        const outerMax = Math.floor(cfg.maxTier * 0.44);
+        if (i <= outerMax) {
+          const rOut = i / Math.max(outerMax, 1);
+          const oReach = reach * 0.26 * (1 - 0.32 * rOut);
+          const oWid = wid * 0.42 * (1 - 0.22 * rOut);
+          const tipDist = rStart + reach * 0.80;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          pushWingBlade(
+            ca * tipDist, sa * tipDist, y, h * 0.95,
+            0, oReach, oWid, oWid * 0.78, ang, prog + 0.007, 0, i + wIdx * 7 + 11
+          );
+        }
+      });
+
+      // Mechanical dark floor collars
+      if (i > 0 && (i % 5 === 0 || i === 3)) {
+        pushPrismTier(
+          0, 0,
+          makeChamferProfile(coreR * 1.02, coreR * 1.02, coreR * 0.3),
+          y, 0.22, 0, 0, 1, 0, prog, i * 1.7, y, 1
+        );
+      }
+
+      y += h;
+    }
+
+    // Stainless steel stepped spire
+    const spireParts = [
+      { rb: 0.86, rt: 0.70, h: 4.6 },
+      { rb: 0.75, rt: 0.60, h: 4.4 },
+      { rb: 0.64, rt: 0.50, h: 0.75 },
+      { rb: 0.52, rt: 0.40, h: 4.2 },
+      { rb: 0.42, rt: 0.32, h: 4.0 },
+      { rb: 0.33, rt: 0.24, h: 0.65 },
+      { rb: 0.25, rt: 0.17, h: 3.7 },
+      { rb: 0.18, rt: 0.11, h: 3.4 },
+      { rb: 0.12, rt: 0.055, h: 3.0 },
+      { rb: 0.055, rt: 0.012, h: 3.2 }
+    ];
+
+    let sy = y;
+    spireParts.forEach((s, idx) => {
+      const p = 0.88 + (idx / spireParts.length) * 0.115;
+      pushCylinder(0, 0, sy, s.h, s.rb, s.rt, 14, 2, 0, p, 100 + idx, sy, true);
+      sy += s.h;
+    });
+
+    pushCylinder(0, 0, sy, 1.5, 0.045, 0.008, 8, 2, 0, 1.0, 199, sy, true);
+    pushCylinder(0, 0, sy - 0.4, 0.30, 0.16, 0.16, 8, 9, 0, 1.0, 200, sy - 0.4, true);
+  }
+
+  function pushFountainJets() {
+    const jets = [];
+    let s = 17.3;
+    function rnd() {
+      s = (s * 9301 + 49297) % 233280;
+      return s / 233280;
+    }
+
+    // Main mid-lake jets
+    for (let i = 0; i < 34; i++) {
+      const t = i / 33;
+      const x = -44 + t * 38 + Math.sin(i * 2.1) * 1.6;
+      const z = 66 + Math.sin(t * Math.PI) * 10 + Math.cos(i * 1.7) * 2.5;
+      if (!pointInLake(x, z, 0.88)) continue;
+      jets.push([x, z, 4.0 + 5.2 * Math.sin(t * Math.PI) + rnd() * 1.8]);
+    }
+    // Foreground channel jets
+    for (let i = 0; i < 18; i++) {
+      const x = -26 + (i / 17) * 22 + (rnd() - 0.5) * 3;
+      const z = 102 + rnd() * 32;
+      if (!pointInLake(x, z, 0.88)) continue;
+      jets.push([x, z, 3.2 + rnd() * 4.2]);
+    }
+
+    jets.forEach((j, idx) => {
+      const bx = j[0], bz = j[1], H = j[2];
+      const prog = 0.25 + (idx / Math.max(jets.length, 1)) * 0.12;
+      const leanX = Math.sin(idx * 1.9) * 1.1;
+      const leanZ = Math.cos(idx * 2.3) * 0.9;
+      const segs = 3;
+      const yBase = 0.30;
+      for (let k = 0; k < segs; k++) {
+        const f0 = k / segs, f1 = (k + 1) / segs;
+        const y0 = yBase + H * f0;
+        const y1 = yBase + H * f1;
+        const ox0 = leanX * f0 * f0, oz0 = leanZ * f0 * f0;
+        const ox1 = leanX * f1 * f1, oz1 = leanZ * f1 * f1;
+        const r0 = 0.42 * (1.0 - f0 * 0.75);
+        const r1 = 0.42 * (1.0 - f1 * 0.75);
+        const midx = (ox0 + ox1) * 0.5, midz = (oz0 + oz1) * 0.5;
+        pushCylinder(
+          bx + midx, bz + midz, y0, y1 - y0, r0, r1, 6, 14, 0, prog, H, yBase, false
+        );
+      }
+    });
+  }
+
+  function buildScene() {
+    verts.length = 0;
+
+    pushGroundPlane();
+    buildWater();
+
+    // Burj dry central plaza 3D decks
+    pushFanDisk(0, 0, 15.2, 15.2, 0.12, 48, 0, 8, 0.45, -5, 3, 0);
+    pushFanDisk(0, 0, 13.6, 13.6, 0.17, 48, 0, 16, 0.25, -5, 4, 0);
+
+    // Burj Khalifa
+    pushBurjKhalifa();
+
+    // Hero Skyscrapers (Left Cluster)
+    const leftTowers = [
+      [-38, 6, 8.5, 8.5, 54, 13, 'slantSpire', 0.10],
+      [-52, 18, 9.0, 9.0, 64, 6, 'slant', 0.20],
+      [-70, 26, 9.5, 9.0, 74, 7, 'slantSpire', 0.15],
+      [-88, 12, 10.0, 9.0, 68, 13, 'setbackSpire', -0.10],
+      [-106, 24, 9.5, 9.0, 62, 7, 'flatMast', 0.05],
+      [-124, 8, 9.5, 9.0, 50, 6, 'setbackSpire', -0.15],
+      [-26, 20, 7.5, 7.5, 44, 7, 'setback', 0.08],
+      [-82, 34, 8.0, 8.0, 44, 7, 'slant', -0.12],
+      [-112, 36, 8.5, 8.0, 38, 6, 'flat', 0.10],
+      [-20, -18, 8.0, 8.0, 50, 7, 'setback', 0.12],
+      [-36, -28, 8.5, 8.5, 58, 13, 'slantSpire', -0.08],
+      [-54, -16, 9.0, 9.0, 52, 6, 'flatMast', 0.05],
+      [-72, -24, 9.0, 9.0, 60, 7, 'flatMast', 0.10],
+      [-92, -14, 9.0, 9.0, 50, 6, 'setback', -0.12],
+      [-116, -22, 9.5, 9.0, 46, 7, 'slant', 0.15],
+      [-140, 26, 9.5, 9.0, 42, 6, 'setback', 0.0],
+      [-32, -44, 8.5, 8.5, 46, 7, 'setbackSpire', 0.1],
+      [-56, -40, 9.0, 9.0, 54, 13, 'slant', -0.1],
+      [-84, -42, 9.0, 9.0, 48, 6, 'flatMast', 0.08],
+      [-110, -48, 9.5, 9.0, 42, 7, 'setback', -0.12],
+      [-78, 48, 7.0, 7.0, 26, 7, 'flat', 0.1],
+      [-88, 58, 7.0, 7.0, 22, 6, 'flat', -0.15],
+      [-98, 46, 7.5, 7.5, 30, 13, 'setback', 0.05],
+      [-112, 58, 8.5, 8.0, 34, 7, 'setback', 0.12],
+      [-130, 72, 8.5, 8.0, 28, 6, 'slant', -0.08],
+      [-142, 48, 9.0, 8.5, 36, 13, 'flat', 0.1]
+    ];
+
+    // Hero Skyscrapers (Right Cluster)
+    const rightTowers = [
+      [38, 8, 8.5, 8.5, 58, 13, 'slantSpire', -0.10],
+      [52, 22, 9.0, 9.0, 62, 11, 'angular', 0.15],
+      [68, 28, 10.0, 9.5, 76, 6, 'twinSlant', 0.12],
+      [90, 14, 11.0, 9.5, 70, 10, 'bronzeMast', 0.05],
+      [112, 24, 9.5, 9.0, 64, 6, 'setbackSpire', -0.10],
+      [132, 10, 9.5, 9.0, 54, 13, 'slantSpire', 0.15],
+      [28, 14, 7.0, 7.0, 40, 11, 'angular', -0.12],
+      [50, 32, 8.5, 8.5, 50, 7, 'setback', 0.1],
+      [76, 32, 8.5, 8.0, 46, 6, 'flatMast', -0.08],
+      [100, 32, 8.5, 8.0, 42, 7, 'setback', 0.12],
+      [124, 34, 8.5, 8.0, 38, 6, 'flat', -0.1],
+      [146, 28, 9.5, 9.0, 44, 7, 'setback', 0.06],
+      [22, -18, 8.0, 8.0, 48, 7, 'setback', -0.1],
+      [42, -26, 8.5, 8.5, 56, 6, 'slantSpire', 0.12],
+      [60, -14, 9.0, 9.0, 54, 13, 'flatMast', -0.06],
+      [82, -22, 9.0, 9.0, 60, 6, 'slant', 0.14],
+      [104, -12, 9.5, 9.0, 52, 7, 'setback', -0.1],
+      [126, -24, 9.5, 9.0, 46, 6, 'flatMast', 0.08],
+      [34, -46, 8.5, 8.5, 42, 13, 'setback', -0.12],
+      [58, -42, 9.0, 9.0, 50, 7, 'setbackSpire', 0.1],
+      [86, -44, 9.0, 9.0, 46, 6, 'slant', -0.08],
+      [112, -48, 9.5, 9.0, 42, 7, 'flat', 0.12],
+      [118, 62, 8.5, 8.0, 40, 7, 'setback', -0.1],
+      [134, 74, 8.5, 8.0, 34, 6, 'slant', 0.15],
+      [148, 52, 9.0, 8.5, 38, 13, 'flatMast', -0.05],
+      [152, 84, 8.0, 8.0, 28, 7, 'flat', 0.1]
+    ];
+
+    let tIdx = 0;
+    leftTowers.forEach(t => {
+      pushTower(t[0], t[1], t[2], t[3], t[4], t[5], t[6], {
+        rot: t[7],
+        prog: 0.05 + ((tIdx * 37) % 100) / 100 * 0.22,
+        seed: 10 + tIdx * 2.13,
+        aux: 0.2 + ((tIdx * 53) % 100) / 100 * 0.7
+      });
+      tIdx++;
+    });
+
+    rightTowers.forEach(t => {
+      pushTower(t[0], t[1], t[2], t[3], t[4], t[5], t[6], {
+        rot: t[7],
+        prog: 0.05 + ((tIdx * 37) % 100) / 100 * 0.22,
+        seed: 10 + tIdx * 2.13,
+        aux: 0.2 + ((tIdx * 53) % 100) / 100 * 0.7
+      });
+      tIdx++;
+    });
+
+    // Background skyline behind Burj & horizon
+    let rng = 24681;
+    function rand() {
+      rng = (rng * 16807) % 2147483647;
+      return (rng - 1) / 2147483646;
+    }
+
+    const styles = [6, 7, 13, 7, 6, 10, 11];
+    const crowns = ['setback', 'slant', 'setbackSpire', 'flatMast', 'slantSpire'];
+    for (let i = 0; i < 85; i++) {
+      const ang = (rand() - 0.5) * 2.3;
+      const dist = 68 + rand() * 150;
+      const x = Math.sin(ang) * dist * (0.75 + rand() * 0.45);
+      const z = -Math.cos(ang) * dist;
+      if (Math.hypot(x, z) < 55) continue;
+      if (z > 35) continue;
+      const w = 5.5 + rand() * 5.0;
+      const H = 28 + rand() * 38 + Math.max(0, -z - 65) * 0.12;
+      const st = styles[Math.floor(rand() * styles.length)];
+      const cr = crowns[Math.floor(rand() * crowns.length)];
+      pushTower(x, z, w, w * (0.85 + rand() * 0.25), H, st, cr, {
+        rot: (rand() - 0.5) * 0.6,
+        prog: 0.02 + rand() * 0.12,
+        seed: 200 + i * 1.91,
+        aux: rand()
+      });
+    }
+
+    // Mid-distance city fabric (behind hero towers, avoiding foreground)
+    for (let i = 0; i < 42; i++) {
+      const a = rand() * Math.PI * 2;
+      const rad = 58 + rand() * 95;
+      const x = Math.cos(a) * rad;
+      const z = Math.sin(a) * rad;
+      if (z > 34) continue;
+      if (Math.hypot(x, z) < 50) continue;
+      if (pointInLake(x, z, 1.2)) continue;
+      const w = 6.0 + rand() * 4.0;
+      const H = 16 + rand() * 22;
+      const st = styles[Math.floor(rand() * styles.length)];
+      pushTower(x, z, w, w, H, st, rand() > 0.4 ? 'flat' : 'setback', {
+        rot: (rand() - 0.5) * 0.8,
+        prog: 0.04 + rand() * 0.16,
+        seed: 400 + i * 1.71,
+        aux: rand()
+      });
+    }
+
+    // Far horizon towers
+    for (let i = 0; i < 36; i++) {
+      const side = (i % 2 === 0) ? 1 : -1;
+      const x = side * (150 + rand() * 120);
+      const z = -140 + rand() * 210;
+      const w = 7 + rand() * 5;
+      const H = 24 + rand() * 34;
+      pushTower(x, z, w, w, H, styles[Math.floor(rand() * styles.length)],
+        rand() > 0.5 ? 'flatMast' : 'setback', {
+          rot: (rand() - 0.5) * 0.5,
+          prog: 0.01 + rand() * 0.08,
+          seed: 700 + i * 1.63,
+          aux: rand()
+        });
+    }
+
+    // Old Town / low-rise foreground-left and around Burj base
+    let oldIdx = 0;
+
+    // Foreground bottom-left cluster
+    for (let gz = 142; gz <= 190; gz += 11) {
+      for (let gx = -58; gx <= -20; gx += 11) {
+        const jx = Math.sin(oldIdx * 2.17 + 1.1) * 2.2;
+        const jz = Math.cos(oldIdx * 1.73 + 0.5) * 2.0;
+        const cx = gx + jx, cz = gz + jz;
+        if (pointInLake(cx, cz, 1.22)) { oldIdx++; continue; }
+        if (Math.hypot(cx, cz) < 18) { oldIdx++; continue; }
+        if (Math.hypot(cx, cz - 233) < 22) { oldIdx++; continue; } // keep near plane clear
+        const w = 5.2 + Math.abs(Math.sin(oldIdx * 1.3)) * 2.8;
+        const d = 5.0 + Math.abs(Math.cos(oldIdx * 1.7)) * 2.6;
+        const h = 3.8 + Math.abs(Math.sin(oldIdx * 0.9)) * 5.2;
+        pushOldTownBlock(cx, cz, w, d, h, (Math.sin(oldIdx * 2.3)) * 0.15,
+          oldIdx * 1.31, oldIdx % 3 === 0);
+        oldIdx++;
+      }
+    }
+
+    // Left shore cluster
+    for (let gz = 62; gz <= 140; gz += 12) {
+      for (let gx = -98; gx <= -68; gx += 12) {
+        const jx = Math.sin(oldIdx * 2.7) * 2.0;
+        const jz = Math.cos(oldIdx * 1.9) * 2.0;
+        const cx = gx + jx, cz = gz + jz;
+        if (pointInLake(cx, cz, 1.25)) { oldIdx++; continue; }
+        const w = 5.0 + Math.abs(Math.sin(oldIdx * 1.4)) * 2.4;
+        const d = 5.0 + Math.abs(Math.cos(oldIdx * 1.8)) * 2.2;
+        const h = 3.2 + Math.abs(Math.sin(oldIdx * 1.1)) * 4.2;
+        pushOldTownBlock(cx, cz, w, d, h, (Math.cos(oldIdx * 1.7)) * 0.18,
+          oldIdx * 1.47, oldIdx % 3 === 1);
+        oldIdx++;
+      }
+    }
+
+    // Around Burj base (left/right) explicit low-rise blocks
+    const baseBlocks = [
+      [-34, 22, 6.0, 5.2, 5.0, 0.12, true],
+      [-28, 30, 6.8, 5.8, 6.2, -0.08, true],
+      [-20, 26, 5.2, 5.0, 4.2, 0.15, false],
+      [-15, 17, 5.8, 4.4, 4.6, -0.10, false],
+      [-22, 13, 5.0, 4.2, 4.0, 0.08, false],
+      [16, 24, 6.0, 5.2, 5.0, -0.12, true],
+      [20, 31, 5.4, 5.0, 4.4, 0.10, false],
+      [13, 12, 5.2, 4.2, 4.2, 0.14, false],
+      [34, 30, 6.4, 5.6, 5.8, 0.06, true],
+      [-44, 24, 6.2, 5.4, 5.2, -0.1, true]
+    ];
+    baseBlocks.forEach((b, idx) => {
+      if (pointInLake(b[0], b[1], 1.2)) return;
+      pushOldTownBlock(b[0], b[1], b[2], b[3], b[4], b[5], 900 + idx * 1.37, b[6]);
+    });
+
+    // Dubai Mall complex (foreground right)
+    pushMall();
+
+    // Palm trees around Burj plaza, lake shores, mall
+    let pIdx = 0;
+    // Ring around Burj plaza
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + 0.2;
+      const r = 14.2 + (i % 2) * 1.5;
+      pushPalm(Math.cos(a) * r, Math.sin(a) * r, 2.4 + (i % 3) * 0.3, pIdx++ * 1.3);
+    }
+    // Lake shores
+    for (let i = 0; i < 40; i++) {
+      const e = LAKE_ELLIPSES[i % LAKE_ELLIPSES.length];
+      const a = i * 1.37;
+      const rx = e.rx * 1.12 + 1.0, rz = e.rz * 1.12 + 1.0;
+      const lx = Math.cos(a) * rx, lz = Math.sin(a) * rz;
+      const cr = Math.cos(e.rot), sr = Math.sin(e.rot);
+      const x = e.cx + lx * cr - lz * sr;
+      const z = e.cz + lx * sr + lz * cr;
+      if (pointInLake(x, z, 1.02)) continue;
+      if (pointInMallZone(x, z)) continue;
+      pushPalm(x, z, 2.2 + (i % 4) * 0.3, pIdx++ * 1.7);
+    }
+    // Around mall promenade (left edge)
+    for (let i = 0; i < 16; i++) {
+      const z = 60 + i * 6;
+      const x = 19 + Math.sin(i * 1.3) * 1.2;
+      pushPalm(x, z, 2.5 + (i % 2) * 0.4, pIdx++ * 1.9);
+    }
+
+    // Fountain jets
+    pushFountainJets();
+  }
+
+  buildScene();
+
+  // ================================================================
+  // 8. VAO / VBO Setup
+  // ================================================================
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+
+  const stride = 15 * 4;
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 6 * 4);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, 9 * 4);
+  gl.enableVertexAttribArray(4);
+  gl.vertexAttribPointer(4, 3, gl.FLOAT, false, stride, 12 * 4);
+  gl.bindVertexArray(null);
+
+  const quadVAO = gl.createVertexArray();
+  gl.bindVertexArray(quadVAO);
+  const quadVBO = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+
+  // Uniform locations
+  const mainLoc = {
+    uVP: gl.getUniformLocation(mainProg, 'uVP'),
+    uLightVP: gl.getUniformLocation(mainProg, 'uLightVP'),
+    uElapsed: gl.getUniformLocation(mainProg, 'uElapsed'),
+    uBuildTime: gl.getUniformLocation(mainProg, 'uBuildTime'),
+    uCamPos: gl.getUniformLocation(mainProg, 'uCamPos'),
+    uSunDir: gl.getUniformLocation(mainProg, 'uSunDir'),
+    uTime: gl.getUniformLocation(mainProg, 'uTime'),
+    uShadowMap: gl.getUniformLocation(mainProg, 'uShadowMap'),
+    uGroundTex: gl.getUniformLocation(mainProg, 'uGroundTex')
+  };
+  const skyLoc = {
+    uCamDir: gl.getUniformLocation(skyProg, 'uCamDir'),
+    uCamRight: gl.getUniformLocation(skyProg, 'uCamRight'),
+    uCamUp: gl.getUniformLocation(skyProg, 'uCamUp'),
+    uSunDir: gl.getUniformLocation(skyProg, 'uSunDir'),
+    uAspect: gl.getUniformLocation(skyProg, 'uAspect'),
+    uTanHalf: gl.getUniformLocation(skyProg, 'uTanHalf'),
+    uTime: gl.getUniformLocation(skyProg, 'uTime')
+  };
+  const shLoc = {
+    uLightVP: gl.getUniformLocation(shadowProg, 'uLightVP'),
+    uElapsed: gl.getUniformLocation(shadowProg, 'uElapsed'),
+    uBuildTime: gl.getUniformLocation(shadowProg, 'uBuildTime')
+  };
+  const brightLoc = { uTex: gl.getUniformLocation(brightProg, 'uTex') };
+  const blurLoc = { uTex: gl.getUniformLocation(blurProg, 'uTex'), uDir: gl.getUniformLocation(blurProg, 'uDir') };
+  const compLoc = {
+    uScene: gl.getUniformLocation(compProg, 'uScene'),
+    uBloom: gl.getUniformLocation(compProg, 'uBloom')
+  };
+
+  // ================================================================
+  // 9. Camera & Controls (Exact reference composition)
+  // ================================================================
+  const FOV = 36 * Math.PI / 180;
+  const DEFAULT_THETA = Math.PI * 0.5;
+  const DEFAULT_PHI = 1.7075;
+  const DEFAULT_RADIUS = 235.0;
+  const TARGET = [0, 46.0, 0];
+
+  let theta = DEFAULT_THETA, goalTheta = DEFAULT_THETA;
+  let phi = DEFAULT_PHI, goalPhi = DEFAULT_PHI;
+  let radius = DEFAULT_RADIUS, goalRadius = DEFAULT_RADIUS;
+
+  let autoRotate = true;
+  let dragging = false, lastX = 0, lastY = 0;
+
+  function clampPhi() {
+    const cc = Math.max(-0.98, Math.min(0.98, (4.0 - TARGET[1]) / Math.max(goalRadius, 1)));
+    const maxP = Math.min(1.76, Math.acos(cc));
+    goalPhi = Math.max(0.22, Math.min(maxP, goalPhi));
+  }
+
+  canvas.addEventListener('mousedown', e => {
+    dragging = true;
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener('mouseup', () => { dragging = false; });
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    goalTheta -= dx * 0.0042;
+    goalPhi -= dy * 0.0042;
+    clampPhi();
+  });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    goalRadius = Math.max(55, Math.min(420, goalRadius + e.deltaY * 0.09));
+    clampPhi();
+  }, { passive: false });
+
+  canvas.addEventListener('touchstart', e => {
+    if (e.touches.length === 1) {
+      dragging = true;
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', e => {
+    if (dragging && e.touches.length === 1) {
+      const dx = e.touches[0].clientX - lastX;
+      const dy = e.touches[0].clientY - lastY;
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      goalTheta -= dx * 0.005;
+      goalPhi -= dy * 0.005;
+      clampPhi();
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchend', () => { dragging = false; });
+
+  let buildStart = performance.now() / 1000;
+  const autoBtn = document.getElementById('autoRotBtn');
+
+  document.getElementById('zoomIn').addEventListener('click', () => {
+    goalRadius = Math.max(55, goalRadius - 20);
+    clampPhi();
+  });
+  document.getElementById('zoomOut').addEventListener('click', () => {
+    goalRadius = Math.min(420, goalRadius + 24);
+    clampPhi();
+  });
+  document.getElementById('rebuildBtn').addEventListener('click', () => {
+    buildStart = performance.now() / 1000;
+    goalTheta = DEFAULT_THETA;
+    goalPhi = DEFAULT_PHI;
+    goalRadius = DEFAULT_RADIUS;
+  });
+  autoBtn.addEventListener('click', () => {
+    autoRotate = !autoRotate;
+    autoBtn.classList.toggle('active', autoRotate);
+    autoBtn.textContent = autoRotate ? 'چرخش خودکار: روشن' : 'چرخش خودکار: خاموش';
+  });
+
+  // ================================================================
+  // 10. Sun & Shadow Matrix
+  // ================================================================
+  const sunDir = [-0.62, 0.20, 0.48];
+  const sunLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]);
+  sunDir[0] /= sunLen; sunDir[1] /= sunLen; sunDir[2] /= sunLen;
+
+  const sunPos = [sunDir[0] * 210, sunDir[1] * 210, sunDir[2] * 210];
+  const lightProj = mat4Ortho(-155, 155, -155, 155, 10, 540);
+  const lightView = mat4LookAt(sunPos, [0, 32, 0], [0, 1, 0]);
+  const lightVP = mat4Mul(lightProj, lightView);
+
+  // ================================================================
+  // 11. Render Loop
+  // ================================================================
+  const TAN_HALF = Math.tan(FOV * 0.5);
+  const totalVerts = verts.length / 15;
+  let prevTime = performance.now() / 1000;
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.35);
+    const w = Math.max(1, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    setupPost(canvas.width, canvas.height);
+    return { w: canvas.width, h: canvas.height };
+  }
+
+  function render() {
+    requestAnimationFrame(render);
+    const dims = resizeCanvas();
+    const w = dims.w, h = dims.h;
+
+    const now = performance.now() / 1000;
+    const dt = Math.min(0.05, Math.max(0.001, now - prevTime));
+    prevTime = now;
+    const elapsed = now - buildStart;
+
+    if (autoRotate && !dragging) {
+      goalTheta += dt * 0.0085;
+    }
+
+    const lerp = 1.0 - Math.exp(-dt * 9.0);
+    theta += (goalTheta - theta) * lerp;
+    phi += (goalPhi - phi) * lerp;
+    radius += (goalRadius - radius) * lerp;
+
+    const sinP = Math.sin(phi), cosP = Math.cos(phi);
+    const eye = [
+      TARGET[0] + radius * sinP * Math.cos(theta),
+      TARGET[1] + radius * cosP,
+      TARGET[2] + radius * sinP * Math.sin(theta)
+    ];
+    if (eye[1] < 2.2) eye[1] = 2.2;
+
+    const aspect = w / Math.max(h, 1);
+    const proj = mat4Perspective(FOV, aspect, 0.6, 1100);
+    const view = mat4LookAt(eye, TARGET, [0, 1, 0]);
+    const vp = mat4Mul(proj, view);
+
+    // === PASS 1: SHADOW MAP ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
+    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+
+    gl.useProgram(shadowProg);
+    gl.uniformMatrix4fv(shLoc.uLightVP, false, lightVP);
+    gl.uniform1f(shLoc.uElapsed, elapsed);
+    gl.uniform1f(shLoc.uBuildTime, BUILD_TIME);
+
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, totalVerts);
+
+    // === PASS 2: MAIN SCENE ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, usePost ? sceneMSFBO : null);
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.55, 0.68, 0.85, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // 2A. Sky dome
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.useProgram(skyProg);
+
+    const fwdX = TARGET[0] - eye[0];
+    const fwdY = TARGET[1] - eye[1];
+    const fwdZ = TARGET[2] - eye[2];
+    const fLen = Math.hypot(fwdX, fwdY, fwdZ) || 1;
+    const fnx = fwdX / fLen, fny = fwdY / fLen, fnz = fwdZ / fLen;
+
+    let rx = -fnz, ry = 0, rz = fnx;
+    const rLen = Math.hypot(rx, ry, rz) || 1;
+    rx /= rLen; rz /= rLen;
+    const ux = ry * fnz - rz * fny;
+    const uy = rz * fnx - rx * fnz;
+    const uz = rx * fny - ry * fnx;
+
+    gl.uniform3f(skyLoc.uCamDir, fnx, fny, fnz);
+    gl.uniform3f(skyLoc.uCamRight, rx, ry, rz);
+    gl.uniform3f(skyLoc.uCamUp, ux, uy, uz);
+    gl.uniform3f(skyLoc.uSunDir, sunDir[0], sunDir[1], sunDir[2]);
+    gl.uniform1f(skyLoc.uAspect, aspect);
+    gl.uniform1f(skyLoc.uTanHalf, TAN_HALF);
+    gl.uniform1f(skyLoc.uTime, now);
+
+    gl.bindVertexArray(quadVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 2B. 3D World
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.useProgram(mainProg);
+
+    gl.uniformMatrix4fv(mainLoc.uVP, false, vp);
+    gl.uniformMatrix4fv(mainLoc.uLightVP, false, lightVP);
+    gl.uniform1f(mainLoc.uElapsed, elapsed);
+    gl.uniform1f(mainLoc.uBuildTime, BUILD_TIME);
+    gl.uniform3f(mainLoc.uCamPos, eye[0], eye[1], eye[2]);
+    gl.uniform3f(mainLoc.uSunDir, sunDir[0], sunDir[1], sunDir[2]);
+    gl.uniform1f(mainLoc.uTime, now);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+    gl.uniform1i(mainLoc.uShadowMap, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, groundTex);
+    gl.uniform1i(mainLoc.uGroundTex, 1);
+
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, totalVerts);
+
+    // === PASS 3: POST-PROCESSING ===
+    if (usePost) {
+      const bw = bloomW, bh = bloomH;
+
+      // Resolve MSAA
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, sceneMSFBO);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, resolveFBO);
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+
+      gl.disable(gl.DEPTH_TEST);
+      gl.bindVertexArray(quadVAO);
+
+      // Bright pass -> bloomFBO1
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBO1);
+      gl.viewport(0, 0, bw, bh);
+      gl.useProgram(brightProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, resolveTex);
+      gl.uniform1i(brightLoc.uTex, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // Blur H: bloom1 -> bloom2
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBO2);
+      gl.useProgram(blurProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, bloomTex1);
+      gl.uniform1i(blurLoc.uTex, 0);
+      gl.uniform2f(blurLoc.uDir, 1.0 / bw, 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // Blur V: bloom2 -> bloom1
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBO1);
+      gl.useProgram(blurProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, bloomTex2);
+      gl.uniform1i(blurLoc.uTex, 0);
+      gl.uniform2f(blurLoc.uDir, 0.0, 1.0 / bh);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // Composite to screen
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(compProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, resolveTex);
+      gl.uniform1i(compLoc.uScene, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, bloomTex1);
+      gl.uniform1i(compLoc.uBloom, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    gl.bindVertexArray(null);
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
